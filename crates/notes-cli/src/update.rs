@@ -38,12 +38,11 @@ const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
 pub struct UpdateReport {
     pub current: String,
     pub latest: String,
-    pub update_available: bool,
     /// The executable this run replaced, if it replaced one.
     pub path: Option<PathBuf>,
 }
 
-pub fn run(check_only: bool, force: bool) -> Result<UpdateReport> {
+pub fn run(force: bool) -> Result<UpdateReport> {
     let current = env!("CARGO_PKG_VERSION");
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -57,10 +56,9 @@ pub fn run(check_only: bool, force: bool) -> Result<UpdateReport> {
     let mut report = UpdateReport {
         current: current.into(),
         latest: latest.clone(),
-        update_available,
         path: None,
     };
-    if check_only || (!update_available && !force) {
+    if !update_available && !force {
         return Ok(report);
     }
 
