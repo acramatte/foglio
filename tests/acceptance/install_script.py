@@ -69,7 +69,8 @@ def archive(reported):
     return out.getvalue()
 
 
-def publish(version, reported=None, checksum=None, listed=True, target_platform="linux-x86_64", extra_sums=""):
+def publish(version, reported=None, checksum=None, listed=True, target_platform=None, extra_sums=""):
+    target_platform = target_platform or TARGET
     data = archive(reported or f"notes {version}")
     digest = checksum if checksum is not None else hashlib.sha256(data).hexdigest()
     asset_name = ASSET.format(version, target_platform)
@@ -92,6 +93,17 @@ def native_target_platform():
         ("Darwin", "arm64"): "darwin-aarch64",
         ("Darwin", "x86_64"): "darwin-x86_64",
     }.get(key)
+
+
+# The fake `uname` reports the host's own platform where it has a prebuilt CLI,
+# so install.sh picks the link-replacing `mv` flag that host's `mv` supports
+# (GNU -T, BSD -h). Other hosts pretend to be Linux x86_64.
+TARGET = native_target_platform() or "linux-x86_64"
+UNAME = {
+    "linux-x86_64": ("Linux", "x86_64"),
+    "darwin-aarch64": ("Darwin", "arm64"),
+    "darwin-x86_64": ("Darwin", "x86_64"),
+}[TARGET]
 
 
 class InstallScript(unittest.TestCase):
@@ -119,7 +131,7 @@ class InstallScript(unittest.TestCase):
         digest = shutil.which("sha256sum") or shutil.which("shasum")
         self.assertIsNotNone(digest, "sha256sum or shasum is required to run install.sh")
         (self.tools / Path(digest).name).symlink_to(digest)
-        self.shim("uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac')
+        self.shim("uname", f'case "$1" in -s) echo {UNAME[0]} ;; -m) echo {UNAME[1]} ;; esac')
 
     def shim(self, name, body):
         path = self.tools / name
@@ -285,7 +297,7 @@ class InstallScript(unittest.TestCase):
         self.assertRefused(self.install("9.9.9"), "does not match its checksum", "9.9.8")
         publish("9.9.9", checksum="short")
         self.assertRefused(self.install("9.9.9"), "does not list", "9.9.8")
-        publish("9.9.9", extra_sums=f"{'a' * 64}  {ASSET.format('9.9.9', 'linux-x86_64')}\n")
+        publish("9.9.9", extra_sums=f"{'a' * 64}  {ASSET.format('9.9.9', TARGET)}\n")
         self.assertRefused(self.install("9.9.9"), "does not list", "9.9.8")
         publish("9.9.9", listed=False)
         self.assertRefused(self.install("9.9.9"), "does not list", "9.9.8")
