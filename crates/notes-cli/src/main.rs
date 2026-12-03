@@ -4,10 +4,13 @@ use notes_core::{Error, Library, Result};
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
+use update::UpdateOutcome;
+
 mod update;
+
 #[derive(Parser)]
 #[command(
     name = "notes",
@@ -23,12 +26,23 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
+
 #[derive(Subcommand)]
 enum Command {
     /// Create/select a library without modifying existing Markdown files.
-    Init {
-        directory: PathBuf,
+    Init { directory: PathBuf },
+    #[command(flatten)]
+    Library(LibraryCommand),
+    /// Install the latest signed GitHub release of this CLI where it is installed, then run doctor.
+    Update {
+        /// Reinstall the latest release even when already up to date.
+        #[arg(long)]
+        force: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum LibraryCommand {
     /// Create an ordinary Markdown note. Filename defaults to title with spaces replaced by hyphens.
     New {
         title: String,
@@ -85,54 +99,53 @@ enum Command {
         #[command(subcommand)]
         command: TagCommand,
     },
-    /// Install the latest signed GitHub release of this CLI where it is installed, then run doctor.
-    Update {
-        /// Reinstall the latest release even when already up to date.
-        #[arg(long)]
-        force: bool,
-    },
 }
+
 #[derive(Subcommand)]
 enum TagCommand {
     Add { path: String, tag: String },
     Remove { path: String, tag: String },
 }
+
 struct Output {
     result: Value,
     diagnostics: Value,
     incomplete: bool,
     human: String,
 }
-fn execute(cli: &Cli) -> Result<Output> {
-    let command = cli.command.as_ref().unwrap();
-    if let Command::Update { force } = command {
-        return run_update(cli, *force);
-    }
-    if let Command::Init { directory } = command {
-        if cli.library.is_some() {
-            return Err(Error::new(
-                ErrorCode::Usage,
-                "init directory and --library are mutually exclusive",
-            ));
+
+fn execute(library: Option<&Path>, command: &Command) -> Result<Output> {
+    match command {
+        Command::Update { force } => run_update(library, *force),
+        Command::Init { directory } => {
+            if library.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Usage,
+                    "init directory and --library are mutually exclusive",
+                ));
+            }
+            let (lib, r) = Library::init(directory)?;
+            Ok(Output {
+                result: json!({"root":lib.root(),"notes":r.summaries()}),
+                diagnostics: json!(r.diagnostics),
+                incomplete: r.incomplete,
+                human: format!(
+                    "Selected {}\n{} notes\n",
+                    lib.root().display(),
+                    r.notes.len()
+                ),
+            })
         }
-        let (lib, r) = Library::init(directory)?;
-        return Ok(Output {
-            result: json!({"root":lib.root(),"notes":r.summaries()}),
-            diagnostics: json!(r.diagnostics),
-            incomplete: r.incomplete,
-            human: format!(
-                "Selected {}\n{} notes\n",
-                lib.root().display(),
-                r.notes.len()
-            ),
-        });
+        Command::Library(command) => execute_library(library, command),
     }
-    let lib = Library::resolve(cli.library.as_deref())?;
+}
+
+fn execute_library(library: Option<&Path>, command: &LibraryCommand) -> Result<Output> {
+    let lib = Library::resolve(library)?;
     let mut diagnostics = json!([]);
     let mut incomplete = false;
     let (result, human) = match command {
-        Command::Init { .. } | Command::Update { .. } => unreachable!(),
-        Command::Search {
+        LibraryCommand::Search {
             query,
             phrase,
             prefix,
@@ -167,7 +180,7 @@ fn execute(cli: &Cli) -> Result<Output> {
                 .collect();
             (json!(report), human)
         }
-        Command::Doctor => {
+        LibraryCommand::Doctor => {
             let report = lib.doctor()?;
             diagnostics = json!(report.diagnostics);
             incomplete = report.incomplete;
@@ -185,10 +198,10 @@ fn execute(cli: &Cli) -> Result<Output> {
             }
             (json!(report), human)
         }
-        Command::Rescan | Command::Reindex | Command::Status => {
+        LibraryCommand::Rescan | LibraryCommand::Reindex | LibraryCommand::Status => {
             let status = match command {
-                Command::Rescan => lib.rescan()?,
-                Command::Reindex => lib.reindex()?,
+                LibraryCommand::Rescan => lib.rescan()?,
+                LibraryCommand::Reindex => lib.reindex()?,
                 _ => lib.status()?,
             };
             diagnostics = json!(status.diagnostics);
@@ -203,7 +216,7 @@ fn execute(cli: &Cli) -> Result<Output> {
             );
             (json!(status), human)
         }
-        Command::New {
+        LibraryCommand::New {
             title,
             path,
             body,
@@ -220,11 +233,11 @@ fn execute(cli: &Cli) -> Result<Output> {
             )?;
             (json!(e), format!("{}\n", e.path))
         }
-        Command::List | Command::Tags => {
+        LibraryCommand::List | LibraryCommand::Tags => {
             let r = lib.scan()?;
             diagnostics = json!(r.diagnostics);
             incomplete = r.incomplete;
-            if matches!(command, Command::Tags) {
+            if matches!(command, LibraryCommand::Tags) {
                 let mut tags: Vec<_> = r
                     .notes
                     .iter()
@@ -242,17 +255,17 @@ fn execute(cli: &Cli) -> Result<Output> {
                 (json!(r.summaries()), human)
             }
         }
-        Command::Show { path } => {
+        LibraryCommand::Show { path } => {
             let e = lib.get(path)?;
             (json!(e), e.document.source)
         }
-        Command::Move { path, destination } => {
+        LibraryCommand::Move { path, destination } => {
             let e = lib.get(path)?;
             let c = lib.move_note(path, &e.document.revision, destination)?;
             incomplete = !c.durability_confirmed;
             (json!(c), format!("Moved to {destination}\n"))
         }
-        Command::Delete { path, yes } => {
+        LibraryCommand::Delete { path, yes } => {
             let e = lib.get(path)?;
             if !yes {
                 if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
@@ -273,7 +286,7 @@ fn execute(cli: &Cli) -> Result<Output> {
             incomplete = !c.durability_confirmed;
             (json!(c), format!("Deleted {}\n", e.path))
         }
-        Command::Tag { command } => {
+        LibraryCommand::Tag { command } => {
             let (path, tag, add) = match command {
                 TagCommand::Add { path, tag } => (path, tag, true),
                 TagCommand::Remove { path, tag } => (path, tag, false),
@@ -291,16 +304,38 @@ fn execute(cli: &Cli) -> Result<Output> {
         human,
     })
 }
-fn run_update(cli: &Cli, force: bool) -> Result<Output> {
-    let r = update::run(force)?;
-    let (current, latest) = (&r.current, &r.latest);
-    let mut doctor = Value::Null;
-    let human = match &r.path {
-        None => format!("notes {current} is up to date (latest release: {latest}).\n"),
-        Some(path) => {
-            // Doctor from the new binary, as a post-install check of the library it serves.
-            let mut child = std::process::Command::new(path);
-            if let Some(library) = &cli.library {
+
+fn run_update(library: Option<&Path>, force: bool) -> Result<Output> {
+    Ok(format_update_outcome(update::run(force)?, library))
+}
+
+fn format_update_outcome(outcome: UpdateOutcome, library: Option<&Path>) -> Output {
+    match outcome {
+        UpdateOutcome::UpToDate { current, latest } => {
+            let current = current.to_string();
+            let latest = latest.to_string();
+            Output {
+                human: format!("notes {current} is up to date (latest release: {latest}).\n"),
+                result: json!({
+                    "current": current,
+                    "latest": latest,
+                    "updated": false,
+                    "path": null,
+                    "doctor": null,
+                }),
+                diagnostics: json!([]),
+                incomplete: false,
+            }
+        }
+        UpdateOutcome::Updated {
+            current,
+            latest,
+            path,
+        } => {
+            let current = current.to_string();
+            let latest = latest.to_string();
+            let mut child = std::process::Command::new(&path);
+            if let Some(library) = library {
                 child.arg("--library").arg(library);
             }
             let report = child
@@ -318,7 +353,7 @@ fn run_update(cli: &Cli, force: bool) -> Result<Output> {
                 ),
                 Some(v) => {
                     let error = v["error"]["message"].as_str().unwrap_or("unknown error");
-                    match &cli.library {
+                    match library {
                         Some(library) => {
                             format!("Doctor: could not check {}: {error}", library.display())
                         }
@@ -329,26 +364,26 @@ fn run_update(cli: &Cli, force: bool) -> Result<Output> {
                 }
                 None => "Doctor: could not run the new binary's doctor.".to_string(),
             };
-            doctor = report.unwrap_or(Value::Null);
-            format!(
+            let human = format!(
                 "Updated {} ({current} -> {latest}); verified signature, checksum and version.\n{check}\n",
                 path.display()
-            )
+            );
+            Output {
+                result: json!({
+                    "current": current,
+                    "latest": latest,
+                    "updated": true,
+                    "path": path,
+                    "doctor": report.unwrap_or(Value::Null),
+                }),
+                diagnostics: json!([]),
+                incomplete: false,
+                human,
+            }
         }
-    };
-    Ok(Output {
-        result: json!({
-            "current": current,
-            "latest": latest,
-            "updated": r.path.is_some(),
-            "path": r.path,
-            "doctor": doctor,
-        }),
-        diagnostics: json!([]),
-        incomplete: false,
-        human,
-    })
+    }
 }
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     let wants_json = args
@@ -374,11 +409,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if cli.command.is_none() {
+    let Some(command) = &cli.command else {
         let _ = Cli::command().print_help();
         return ExitCode::SUCCESS;
-    }
-    match execute(&cli) {
+    };
+    match execute(cli.library.as_deref(), command) {
         Ok(o) => {
             if cli.json {
                 println!(
@@ -405,7 +440,7 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::from(
-                if o.incomplete && matches!(cli.command, Some(Command::Doctor)) {
+                if o.incomplete && matches!(command, Command::Library(LibraryCommand::Doctor)) {
                     5
                 } else {
                     u8::from(o.incomplete)
@@ -429,5 +464,131 @@ fn main() -> ExitCode {
             }
             ExitCode::from(code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_doctor_stub(dir: &Path, payload: &str) -> PathBuf {
+        let bin = dir.join("notes");
+        fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' '{payload}'\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn up_to_date_outcome_never_runs_doctor_and_populates_clean_envelope() {
+        let out = format_update_outcome(
+            UpdateOutcome::UpToDate {
+                current: "0.6.1".parse().unwrap(),
+                latest: "0.6.1".parse().unwrap(),
+            },
+            None,
+        );
+        assert_eq!(
+            out.human,
+            "notes 0.6.1 is up to date (latest release: 0.6.1).\n"
+        );
+        assert_eq!(out.result["updated"], false);
+        assert!(out.result["path"].is_null());
+        assert!(out.result["doctor"].is_null());
+    }
+
+    #[test]
+    fn updated_outcome_embeds_new_binary_doctor_report_and_forwards_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("args.txt");
+        let bin = dir.path().join("notes");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"result\":{{\"ok\":true}},\"diagnostics\":[],\"incomplete\":false,\"error\":null}}'\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lib = dir.path().join("my-notes");
+        let out = format_update_outcome(
+            UpdateOutcome::Updated {
+                current: "0.6.1".parse().unwrap(),
+                latest: "0.6.2".parse().unwrap(),
+                path: bin.clone(),
+            },
+            Some(&lib),
+        );
+        assert!(
+            out.human.contains("Doctor: no issues found."),
+            "{}",
+            out.human
+        );
+        assert_eq!(out.result["updated"], true);
+        assert_eq!(out.result["doctor"]["result"]["ok"], true);
+        assert_eq!(
+            fs::read_to_string(&seen)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["--library", lib.to_str().unwrap(), "--json", "doctor"]
+        );
+
+        let issues_bin = write_doctor_stub(
+            dir.path(),
+            r#"{"result":{},"diagnostics":[{"code":"stale"},{"code":"orphan"}],"incomplete":true,"error":null}"#,
+        );
+        let issues = format_update_outcome(
+            UpdateOutcome::Updated {
+                current: "0.6.1".parse().unwrap(),
+                latest: "0.6.2".parse().unwrap(),
+                path: issues_bin,
+            },
+            None,
+        );
+        assert!(
+            issues
+                .human
+                .contains("Doctor: 2 issue(s) found; run `notes doctor` for details."),
+            "{}",
+            issues.human
+        );
+
+        let err_bin = write_doctor_stub(
+            dir.path(),
+            r#"{"result":null,"diagnostics":[],"incomplete":true,"error":{"code":"not_found","message":"no library selected"}}"#,
+        );
+        let no_lib = format_update_outcome(
+            UpdateOutcome::Updated {
+                current: "0.6.1".parse().unwrap(),
+                latest: "0.6.2".parse().unwrap(),
+                path: err_bin.clone(),
+            },
+            None,
+        );
+        assert!(
+            no_lib.human.contains("Pass --library to check one."),
+            "{}",
+            no_lib.human
+        );
+        let bad_lib = format_update_outcome(
+            UpdateOutcome::Updated {
+                current: "0.6.1".parse().unwrap(),
+                latest: "0.6.2".parse().unwrap(),
+                path: err_bin,
+            },
+            Some(&lib),
+        );
+        assert!(
+            bad_lib.human.contains(&format!(
+                "Doctor: could not check {}: no library selected",
+                lib.display()
+            )),
+            "{}",
+            bad_lib.human
+        );
     }
 }

@@ -1,88 +1,195 @@
 //! `notes update`: replace the running `notes` with the CLI from the latest
-//! GitHub release. Nothing is installed unless the release's `SHA256SUMS`
-//! carries a valid minisign signature from the release key embedded below,
-//! the archive matches its signed checksum, and the extracted binary reports
-//! the release version. Replacement is a same-directory rename, so a failure
-//! at any step leaves the installed binary unchanged.
+//! GitHub release after verifying the release's minisign signature over
+//! `SHA256SUMS`, the archive's SHA-256 digest, and the extracted binary's
+//! `--version` output.
 
+use minisign_verify::{PublicKey, Signature};
 use notes_core::{Error, ErrorCode, Result};
 use std::{
+    ffi::{OsStr, OsString},
+    fmt,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
+    str::FromStr,
     time::Duration,
 };
 
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/acramatte/foglio/releases/latest";
 const RELEASES_PAGE: &str = "https://github.com/acramatte/foglio/releases/latest";
+const RELEASE_PUBLIC_KEY_FILE: &str = include_str!("../../../docs/foglio-release.pub");
 
-/// Same key as `docs/foglio-release.pub` and the desktop update check.
-const RELEASE_PUBLIC_KEY: &str = "RWTT27n1HSzADR0Sylcq5vOHoO1xUcbnU+VDibwyJpwXsMGmeFAGaWPL";
+const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The CLI archive suffix for this build's own target, fixed at compile time
-/// so an update never cross-grades to another platform's binary.
-const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    Some("linux-x86_64")
-} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    Some("darwin-aarch64")
-} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-    Some("darwin-x86_64")
-} else {
-    None
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version([u64; 3]);
 
-/// Generous cap on any single download; the CLI archive is a few MB.
-const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
+impl FromStr for Version {
+    type Err = Error;
 
-#[derive(Debug)]
-pub struct UpdateReport {
-    pub current: String,
-    pub latest: String,
-    /// The executable this run replaced, if it replaced one.
-    pub path: Option<PathBuf>,
+    fn from_str(value: &str) -> Result<Self> {
+        let parse_part = |part: &str| -> Option<u64> {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse().ok())
+                .flatten()
+        };
+        let mut parts = value.split('.');
+        let parsed = (|| {
+            let v = [
+                parse_part(parts.next()?)?,
+                parse_part(parts.next()?)?,
+                parse_part(parts.next()?)?,
+            ];
+            parts.next().is_none().then_some(Self(v))
+        })();
+        parsed.ok_or_else(|| io_error(format!("invalid X.Y.Z release version: {value:?}")))
+    }
 }
 
-/// Where releases come from and the key that signs them.
-struct Source<'a> {
-    latest_url: &'a str,
-    public_key: &'a str,
-    /// Refuse plain-HTTP URLs, including HTTPS-to-HTTP redirects.
-    https_only: bool,
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0[0], self.0[1], self.0[2])
+    }
 }
 
-const GITHUB: Source<'static> = Source {
-    latest_url: LATEST_RELEASE_URL,
-    public_key: RELEASE_PUBLIC_KEY,
-    https_only: true,
-};
-
-pub fn run(force: bool) -> Result<UpdateReport> {
-    let exe = std::env::current_exe()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    run_with(&GITHUB, env!("CARGO_PKG_VERSION"), &exe, force)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    LinuxX86_64,
+    DarwinAarch64,
+    DarwinX86_64,
 }
 
-fn run_with(source: &Source, current: &str, exe: &Path, force: bool) -> Result<UpdateReport> {
-    let agent = ureq::AgentBuilder::new()
-        .https_only(source.https_only)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .user_agent(concat!("foglio-notes/", env!("CARGO_PKG_VERSION")))
-        .build();
-    let release: serde_json::Value = serde_json::from_slice(&download(&agent, source.latest_url)?)
-        .map_err(|e| io_error(format!("reading the latest release metadata: {e}")))?;
-    let latest = release_version(&release)?;
-    let update_available = newer_version(&latest, current).unwrap_or(false);
-    let mut report = UpdateReport {
-        current: current.into(),
-        latest: latest.clone(),
-        path: None,
-    };
-    if !update_available && !force {
-        return Ok(report);
+impl Platform {
+    const fn current() -> Option<Self> {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Self::LinuxX86_64)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Self::DarwinAarch64)
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Some(Self::DarwinX86_64)
+        } else {
+            None
+        }
     }
 
-    let platform = PLATFORM.ok_or_else(|| {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "linux-x86_64",
+            Self::DarwinAarch64 => "darwin-aarch64",
+            Self::DarwinX86_64 => "darwin-x86_64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallTarget {
+    Versioned { home: PathBuf, active_dir: OsString },
+    Standalone { exe: PathBuf, parent: PathBuf },
+}
+
+impl InstallTarget {
+    fn detect(exe: &Path) -> Result<Self> {
+        if exe.starts_with("/usr") && !exe.starts_with("/usr/local") {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "{} is managed by the Foglio system package; install the new Debian package from {RELEASES_PAGE} instead",
+                    exe.display()
+                ),
+            ));
+        }
+        let parent = exe
+            .parent()
+            .ok_or_else(|| io_error(format!("{} has no parent directory", exe.display())))?;
+        if let (Some(active_dir), Some(home)) = (parent.file_name(), parent.parent()) {
+            let current = home.join("current");
+            let is_active_release = current
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+                && match (
+                    std::fs::canonicalize(&current),
+                    std::fs::canonicalize(parent),
+                ) {
+                    (Ok(linked), Ok(actual)) => linked == actual,
+                    _ => false,
+                };
+            if is_active_release {
+                return Ok(Self::Versioned {
+                    home: home.to_path_buf(),
+                    active_dir: active_dir.to_os_string(),
+                });
+            }
+        }
+        Ok(Self::Standalone {
+            exe: exe.to_path_buf(),
+            parent: parent.to_path_buf(),
+        })
+    }
+
+    fn staging_parent(&self) -> &Path {
+        match self {
+            Self::Versioned { home, .. } => home,
+            Self::Standalone { parent, .. } => parent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sha256Digest([u8; 32]);
+
+impl Sha256Digest {
+    fn from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            *slot = ((hi << 4) | lo) as u8;
+        }
+        Some(Self(out))
+    }
+
+    fn of(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    UpToDate {
+        current: Version,
+        latest: Version,
+    },
+    Updated {
+        current: Version,
+        latest: Version,
+        path: PathBuf,
+    },
+}
+
+struct Source<'a> {
+    latest_url: &'a str,
+    public_key: PublicKey,
+    #[cfg(test)]
+    allow_http: bool,
+}
+
+fn github_source() -> Source<'static> {
+    Source {
+        latest_url: LATEST_RELEASE_URL,
+        public_key: PublicKey::decode(RELEASE_PUBLIC_KEY_FILE)
+            .expect("docs/foglio-release.pub must contain a valid minisign public key"),
+        #[cfg(test)]
+        allow_http: false,
+    }
+}
+
+pub fn run(force: bool) -> Result<UpdateOutcome> {
+    let platform = Platform::current().ok_or_else(|| {
         Error::new(
             ErrorCode::Unsupported,
             format!(
@@ -92,35 +199,71 @@ fn run_with(source: &Source, current: &str, exe: &Path, force: bool) -> Result<U
             ),
         )
     })?;
-    if package_managed(exe) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "{} is managed by the Foglio system package; install the new Debian package from {RELEASES_PAGE} instead",
-                exe.display()
-            ),
-        ));
+    let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let target = InstallTarget::detect(&exe)?;
+    let current: Version = env!("CARGO_PKG_VERSION").parse()?;
+    run_with(&github_source(), platform, current, &target, force)
+}
+
+fn run_with(
+    source: &Source,
+    platform: Platform,
+    current: Version,
+    target: &InstallTarget,
+    force: bool,
+) -> Result<UpdateOutcome> {
+    #[cfg(not(test))]
+    let https_only = true;
+    #[cfg(test)]
+    let https_only = !source.allow_http;
+
+    let agent = ureq::AgentBuilder::new()
+        .https_only(https_only)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent(concat!("foglio-notes/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let metadata = download(&agent, source.latest_url, MAX_METADATA_BYTES)?;
+    let release: serde_json::Value = serde_json::from_slice(&metadata)
+        .map_err(|e| io_error(format!("reading the latest release metadata: {e}")))?;
+    let latest = release_version(&release)?;
+    if latest <= current && !force {
+        return Ok(UpdateOutcome::UpToDate { current, latest });
     }
-    let asset = format!("foglio-notes-v{latest}-{platform}.tar.gz");
-    let sums = download(&agent, &asset_url(&release, "SHA256SUMS")?)?;
-    let signature = download(&agent, &asset_url(&release, "SHA256SUMS.minisig")?)?;
-    if !verify_signature(source.public_key, &sums, &signature) {
+
+    let asset = format!("foglio-notes-v{latest}-{}.tar.gz", platform.as_str());
+    let sums = download(
+        &agent,
+        &asset_url(&release, "SHA256SUMS")?,
+        MAX_METADATA_BYTES,
+    )?;
+    let signature = download(
+        &agent,
+        &asset_url(&release, "SHA256SUMS.minisig")?,
+        MAX_METADATA_BYTES,
+    )?;
+    if !verify_signature(&source.public_key, &sums, &signature) {
         return Err(io_error(
             "SHA256SUMS does not carry a valid release signature; nothing was installed",
         ));
     }
     let expected = checksum_for(&sums, &asset)
         .ok_or_else(|| io_error(format!("signed SHA256SUMS does not list {asset}")))?;
-    let archive = download(&agent, &asset_url(&release, &asset)?)?;
-    report.path = Some(install_verified(&archive, &expected, exe, &latest)?);
-    Ok(report)
+    let archive = download(&agent, &asset_url(&release, &asset)?, MAX_ARCHIVE_BYTES)?;
+    let path = install_verified(&archive, expected, target, latest)?;
+    Ok(UpdateOutcome::Updated {
+        current,
+        latest,
+        path,
+    })
 }
 
 fn io_error(message: impl ToString) -> Error {
     Error::new(ErrorCode::Io, message)
 }
 
-fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
+fn download(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     let response = agent
         .get(url)
         .set(
@@ -129,17 +272,23 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
         )
         .call()
         .map_err(|e| io_error(format!("downloading {url}: {e}")))?;
+    read_bounded(response.into_reader(), max_bytes)
+        .map_err(|e| io_error(format!("downloading {url}: {e}")))
+}
+
+fn read_bounded(reader: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_DOWNLOAD)
-        .read_to_end(&mut body)
-        .map_err(|e| io_error(format!("downloading {url}: {e}")))?;
+    reader.take(max_bytes + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response exceeds {max_bytes}-byte limit"),
+        ));
+    }
     Ok(body)
 }
 
-/// The version of a published, stable `vX.Y.Z` release.
-fn release_version(release: &serde_json::Value) -> Result<String> {
+fn release_version(release: &serde_json::Value) -> Result<Version> {
     if release["draft"].as_bool() != Some(false) || release["prerelease"].as_bool() != Some(false) {
         return Err(io_error(
             "the latest release is not a published stable release",
@@ -148,9 +297,12 @@ fn release_version(release: &serde_json::Value) -> Result<String> {
     release["tag_name"]
         .as_str()
         .and_then(|tag| tag.strip_prefix('v'))
-        .filter(|version| newer_version(version, "0.0.0").is_some())
-        .map(str::to_string)
         .ok_or_else(|| io_error("the latest release tag is not of the form vX.Y.Z"))
+        .and_then(|version| {
+            version
+                .parse()
+                .map_err(|_| io_error("the latest release tag is not of the form vX.Y.Z"))
+        })
 }
 
 fn asset_url(release: &serde_json::Value, name: &str) -> Result<String> {
@@ -164,25 +316,7 @@ fn asset_url(release: &serde_json::Value, name: &str) -> Result<String> {
         .ok_or_else(|| io_error(format!("the latest release has no {name} asset")))
 }
 
-/// Strict numeric x.y.z comparison; `None` when either side is not one.
-fn newer_version(candidate: &str, current: &str) -> Option<bool> {
-    fn parts(version: &str) -> Option<[u64; 3]> {
-        let mut parts = version.split('.');
-        let parsed = [
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        ];
-        parts.next().is_none().then_some(parsed)
-    }
-    Some(parts(candidate)? > parts(current)?)
-}
-
-fn verify_signature(public_key: &str, message: &[u8], signature: &[u8]) -> bool {
-    use minisign_verify::{PublicKey, Signature};
-    let Ok(public_key) = PublicKey::from_base64(public_key) else {
-        return false;
-    };
+fn verify_signature(public_key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
     let Some(signature) = std::str::from_utf8(signature)
         .ok()
         .and_then(|text| Signature::decode(text).ok())
@@ -192,55 +326,28 @@ fn verify_signature(public_key: &str, message: &[u8], signature: &[u8]) -> bool 
     public_key.verify(message, &signature, false).is_ok()
 }
 
-/// The hex SHA-256 `SHA256SUMS` lists for exactly `name`.
-fn checksum_for(sums: &[u8], name: &str) -> Option<String> {
-    std::str::from_utf8(sums).ok()?.lines().find_map(|line| {
+fn checksum_for(sums: &[u8], name: &str) -> Option<Sha256Digest> {
+    let mut matches = std::str::from_utf8(sums).ok()?.lines().filter_map(|line| {
         let (digest, file) = line.split_once(char::is_whitespace)?;
         let file = file.trim_start().trim_start_matches('*');
-        (file == name && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| digest.to_ascii_lowercase())
-    })
+        (file == name).then(|| Sha256Digest::from_hex(digest))
+    });
+    let first = matches.next()??;
+    matches.all(|m| m == Some(first)).then_some(first)
 }
 
-/// Binaries under /usr (but not /usr/local) come from the Debian package;
-/// replacing them would desynchronise dpkg's view of the system.
-fn package_managed(exe: &Path) -> bool {
-    exe.starts_with("/usr") && !exe.starts_with("/usr/local")
-}
-
-/// The release home of an `install.sh` layout: `exe` is `<home>/<version>/notes`
-/// and `<home>/current` is a symlink to that version's directory.
-fn release_home(exe: &Path) -> Option<&Path> {
-    let dir = exe.parent()?;
-    let home = dir.parent()?;
-    let current = home.join("current");
-    let linked = current.symlink_metadata().ok()?.file_type().is_symlink()
-        && std::fs::canonicalize(&current).ok()? == std::fs::canonicalize(dir).ok()?;
-    linked.then_some(home)
-}
-
-/// Check `archive` against `expected_sha256`, extract it, and confirm its
-/// `notes` runs as `version`. Then, in an `install.sh` layout, install it as
-/// `<home>/<version>` and repoint `<home>/current` at it; otherwise rename the
-/// new `notes` over `exe`. Any failure before that switch leaves the installed
-/// release as it was. Returns the new binary's path.
 fn install_verified(
     archive: &[u8],
-    expected_sha256: &str,
-    exe: &Path,
-    version: &str,
+    expected: Sha256Digest,
+    target: &InstallTarget,
+    version: Version,
 ) -> Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    if format!("{:x}", Sha256::digest(archive)) != expected_sha256 {
+    if Sha256Digest::of(archive) != expected {
         return Err(io_error(
             "the downloaded archive does not match its signed checksum; nothing was installed",
         ));
     }
-    let home = release_home(exe);
-    let dir = home
-        .or(exe.parent())
-        .ok_or_else(|| io_error(format!("{} has no parent directory", exe.display())))?;
-    // Staged in the directory it is installed to, so the renames stay on one filesystem.
+    let dir = target.staging_parent();
     let staging = tempfile::Builder::new()
         .prefix(".notes-update-")
         .tempdir_in(dir)
@@ -268,18 +375,20 @@ fn install_verified(
             "the release archive does not contain a notes binary",
         ));
     }
-    let expected = format!("notes {version}");
+    let expected_version = format!("notes {version}");
     let reported = run_version(&staged)
         .map_err(|e| io_error(format!("{}; nothing was installed", e.message)))?;
-    if reported != expected {
+    if reported != expected_version {
         return Err(io_error(format!(
-            "the downloaded binary reports {reported:?}, expected {expected:?}; nothing was installed"
+            "the downloaded binary reports {reported:?}, expected {expected_version:?}; nothing was installed"
         )));
     }
-    let installed = match home {
-        Some(home) => activate(home, &release, version, staging.path())?,
-        None => {
-            // Keep the installed binary's permissions rather than the archive's.
+    let (installed, runnable) = match target {
+        InstallTarget::Versioned { home, active_dir } => {
+            let path = activate(home, active_dir, &release, version, staging.path())?;
+            (path, home.join("current/notes"))
+        }
+        InstallTarget::Standalone { exe, .. } => {
             if let Ok(metadata) = std::fs::metadata(exe) {
                 std::fs::set_permissions(&staged, metadata.permissions())?;
             }
@@ -289,36 +398,38 @@ fn install_verified(
                     format!("could not replace {}: {e}", exe.display()),
                 )
             })?;
-            exe.to_path_buf()
+            (exe.clone(), exe.clone())
         }
     };
-    // Confirm what is now installed runs as the new version.
     let reported =
-        run_version(&installed).map_err(|e| io_error(format!("{} after the update", e.message)))?;
-    if reported != expected {
+        run_version(&runnable).map_err(|e| io_error(format!("{} after the update", e.message)))?;
+    if reported != expected_version {
         return Err(io_error(format!(
             "{} reports {reported:?} after the update",
-            installed.display()
+            runnable.display()
         )));
     }
     Ok(installed)
 }
 
-/// Move `release` to `<home>/<version>`, repoint `<home>/current` at it, and
-/// when that changed the active release, remove releases other than it and
-/// the one `current` named before, which stays for rollback. `scratch` is a directory in `home` removed afterwards.
-fn activate(home: &Path, release: &Path, version: &str, scratch: &Path) -> Result<PathBuf> {
+fn activate(
+    home: &Path,
+    active_dir: &OsStr,
+    release: &Path,
+    version: Version,
+    scratch: &Path,
+) -> Result<PathBuf> {
+    let version_str = version.to_string();
     let current = home.join("current");
-    // The release `current` names, however its link is spelled (9.9.7/, ./9.9.7
-    // or an absolute path), so the rollback copy is recognised.
-    let home_real = std::fs::canonicalize(home).ok();
-    let previous = std::fs::canonicalize(&current)
-        .ok()
-        .filter(|p| p.parent().is_some() && p.parent() == home_real.as_deref())
-        .and_then(|p| p.file_name().map(ToOwned::to_owned));
-    let target = home.join(version);
-    // A reinstall of the same version steps the old copy aside, and puts it
-    // back if the new one cannot take its place.
+    let target = home.join(&version_str);
+    let link = scratch.join("current");
+    std::os::unix::fs::symlink(&version_str, &link).map_err(|e| {
+        Error::new(
+            ErrorCode::Permission,
+            format!("could not stage symlink for {version}: {e}"),
+        )
+    })?;
+
     let replaced = scratch.join("replaced");
     let stepped_aside = target.symlink_metadata().is_ok();
     if stepped_aside {
@@ -333,32 +444,30 @@ fn activate(home: &Path, release: &Path, version: &str, scratch: &Path) -> Resul
             format!("could not install {}: {e}", target.display()),
         ));
     }
-    // rename(2) replaces the link itself, so `current` always resolves.
-    let link = scratch.join("current");
-    std::os::unix::fs::symlink(version, &link)
-        .and_then(|()| std::fs::rename(&link, &current))
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::Permission,
-                format!(
-                    "could not point {} at {version}; the active release is unchanged: {e}",
-                    current.display()
-                ),
-            )
-        })?;
-    // Prune only when the active release changed: a reinstall keeps the rollback
-    // copy. Best effort: the update itself is done.
-    if previous.as_deref() == Some(std::ffi::OsStr::new(version)) {
+    if let Err(e) = std::fs::rename(&link, &current) {
+        let _ = std::fs::remove_dir_all(&target);
+        if stepped_aside {
+            let _ = std::fs::rename(&replaced, &target);
+        }
+        return Err(Error::new(
+            ErrorCode::Permission,
+            format!(
+                "could not point {} at {version}; the active release is unchanged: {e}",
+                current.display()
+            ),
+        ));
+    }
+
+    if active_dir == OsStr::new(&version_str) {
         return Ok(target.join("notes"));
     }
     for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {
         let name = entry.file_name();
+        let is_release_dir = name.to_str().is_some_and(|n| n.parse::<Version>().is_ok());
         let keep = name == "current"
-            || name == version
-            || previous.as_deref() == Some(name.as_os_str())
-            || !name.to_str().is_some_and(|n| {
-                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            });
+            || name == OsStr::new(&version_str)
+            || name == active_dir
+            || !is_release_dir;
         if !keep && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -395,40 +504,81 @@ mod tests {
     use super::*;
     use std::fs;
 
-    // Test-only key pair shared with the desktop update tests; the signature
-    // covers the bytes "v0.3.0\n".
-    const TEST_PUBLIC_KEY: &str = "RWT7HHo9QQLZaqz3YPuwDsCbx9FEDbX62A4EbY3axnm2y8LwGgeFmzWp";
-    const TEST_SIGNATURE: &str = "untrusted comment: \nRUT7HHo9QQLZajXArKJJytC3k4glFY9F5prRPMoa+0FF+VPQop8R3bIreLG4b+/d4d6uHLlqn0VmlOT7vzLMMY8whtGiNGBI9gY=\ntrusted comment: timestamp:1789461107\nd7jfKt24LHagThPUwTdJ1GLtsBLFBtRnmaUT1LxNcxWRz9GunFEQiG/Jj3fWRKaAq/MgNRT+OSbe1VGbDu8xAQ==\n";
+    const FIXTURE_KEY: &str = "RWSNqBxllmCmMV1pJhpRFa42Iw2uU2d4YYGTQQ3lh9SE/JE4clhk2f6e";
+    const FIXTURE_ARCHIVE: &[u8] = include_bytes!("../tests/fixtures/update/notes-9.9.9.tar.gz");
+    const FIXTURE_SUMS: &[u8] = include_bytes!("../tests/fixtures/update/SHA256SUMS");
+    const FIXTURE_SIG: &[u8] = include_bytes!("../tests/fixtures/update/SHA256SUMS.minisig");
 
-    #[test]
-    fn signature_must_match_key_and_message() {
-        let sig = TEST_SIGNATURE.as_bytes();
-        assert!(verify_signature(TEST_PUBLIC_KEY, b"v0.3.0\n", sig));
-        assert!(!verify_signature(TEST_PUBLIC_KEY, b"v0.4.0\n", sig));
-        assert!(!verify_signature(RELEASE_PUBLIC_KEY, b"v0.3.0\n", sig));
-        assert!(!verify_signature(
-            TEST_PUBLIC_KEY,
-            b"v0.3.0\n",
-            b"not a signature"
-        ));
+    fn v(s: &str) -> Version {
+        s.parse().unwrap()
+    }
+
+    fn fixture_key() -> PublicKey {
+        PublicKey::from_base64(FIXTURE_KEY).unwrap()
     }
 
     #[test]
-    fn checksum_lookup_matches_the_exact_asset_name() {
+    fn embedded_release_public_key_decodes() {
+        let source = github_source();
+        assert!(!source.allow_http);
+    }
+
+    #[test]
+    fn signature_must_match_key_and_message() {
+        let key = fixture_key();
+        let release_key = github_source().public_key;
+        assert!(verify_signature(&key, FIXTURE_SUMS, FIXTURE_SIG));
+        let mut tampered = FIXTURE_SUMS.to_vec();
+        tampered[0] ^= 1;
+        assert!(!verify_signature(&key, &tampered, FIXTURE_SIG));
+        assert!(!verify_signature(&release_key, FIXTURE_SUMS, FIXTURE_SIG));
+        assert!(!verify_signature(&key, FIXTURE_SUMS, b"not a signature"));
+    }
+
+    #[test]
+    fn checksum_lookup_matches_exact_name_and_rejects_conflicting_duplicates() {
         let a = "a".repeat(64);
         let b = "B".repeat(64);
         let sums = format!(
-            "{a}  foglio-notes-v1.0.0-linux-x86_64.tar.gz.old\n{b}  foglio-notes-v1.0.0-linux-x86_64.tar.gz\nshort  x.tar.gz\n"
+            "{a}  foglio-notes-v1.0.0-linux-x86_64.tar.gz.old\n{b} *foglio-notes-v1.0.0-linux-x86_64.tar.gz\nshort  x.tar.gz\n"
         );
         assert_eq!(
             checksum_for(sums.as_bytes(), "foglio-notes-v1.0.0-linux-x86_64.tar.gz"),
-            Some("b".repeat(64))
+            Sha256Digest::from_hex(&"b".repeat(64))
         );
         assert_eq!(
             checksum_for(sums.as_bytes(), "foglio-notes-v0.9.0-linux-x86_64.tar.gz"),
             None
         );
         assert_eq!(checksum_for(sums.as_bytes(), "x.tar.gz"), None);
+
+        let conflicting = format!(
+            "{a}  foglio-notes-v1.0.0-linux-x86_64.tar.gz\n{b}  foglio-notes-v1.0.0-linux-x86_64.tar.gz\n"
+        );
+        assert_eq!(
+            checksum_for(
+                conflicting.as_bytes(),
+                "foglio-notes-v1.0.0-linux-x86_64.tar.gz"
+            ),
+            None
+        );
+        let malformed_dup = format!(
+            "short  foglio-notes-v1.0.0-linux-x86_64.tar.gz\n{b}  foglio-notes-v1.0.0-linux-x86_64.tar.gz\n"
+        );
+        assert_eq!(
+            checksum_for(
+                malformed_dup.as_bytes(),
+                "foglio-notes-v1.0.0-linux-x86_64.tar.gz"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn read_bounded_rejects_responses_over_the_limit_without_truncating() {
+        assert_eq!(read_bounded(&b"abcd"[..], 4).unwrap(), b"abcd");
+        let err = read_bounded(&b"abcde"[..], 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -436,26 +586,28 @@ mod tests {
         let release = |tag: &str, draft: bool, prerelease: bool| serde_json::json!({"tag_name": tag, "draft": draft, "prerelease": prerelease});
         assert_eq!(
             release_version(&release("v1.2.3", false, false)).unwrap(),
-            "1.2.3"
+            v("1.2.3")
         );
         assert!(release_version(&release("v1.2.3", true, false)).is_err());
         assert!(release_version(&release("v1.2.3", false, true)).is_err());
         assert!(release_version(&release("1.2.3", false, false)).is_err());
         assert!(release_version(&release("v1.2.3-rc1", false, false)).is_err());
         assert!(release_version(&serde_json::json!({})).is_err());
-        assert_eq!(newer_version("0.10.0", "0.9.9"), Some(true));
-        assert_eq!(newer_version("0.6.1", "0.6.1"), Some(false));
-        assert_eq!(newer_version("0.6.1.1", "0.6.1"), None);
+        assert!(v("0.10.0") > v("0.9.9"));
+        assert_eq!(v("0.6.1"), v("0.6.1"));
+        for bad in ["0.6.1.1", "0.6", "+1.2.3", "1..2", "...", ""] {
+            assert!(bad.parse::<Version>().is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn debian_installs_are_left_to_the_package() {
-        assert!(package_managed(Path::new("/usr/bin/notes")));
-        assert!(!package_managed(Path::new("/usr/local/bin/notes")));
-        assert!(!package_managed(Path::new("/home/me/.local/bin/notes")));
+    fn debian_installs_are_rejected_at_target_detection() {
+        let err = InstallTarget::detect(Path::new("/usr/bin/notes")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert!(InstallTarget::detect(Path::new("/usr/local/bin/notes")).is_ok());
+        assert!(InstallTarget::detect(Path::new("/home/me/.local/bin/notes")).is_ok());
     }
 
-    /// A release-shaped archive whose `notes` prints `notes <version>`.
     fn archive(dir: &Path, version: &str) -> Vec<u8> {
         let src = dir.join("src");
         fs::create_dir_all(&src).unwrap();
@@ -478,11 +630,6 @@ mod tests {
         fs::read(out).unwrap()
     }
 
-    fn sha(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
-    }
-
     fn installed(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("bin/notes");
@@ -492,8 +639,8 @@ mod tests {
         exe
     }
 
-    fn staging_left(exe: &Path) -> bool {
-        fs::read_dir(exe.parent().unwrap()).unwrap().any(|e| {
+    fn staging_left(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().any(|e| {
             e.unwrap()
                 .file_name()
                 .to_string_lossy()
@@ -507,8 +654,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = archive(dir.path(), "9.9.9");
         let exe = installed(dir.path());
+        let target = InstallTarget::detect(&exe).unwrap();
         assert_eq!(
-            install_verified(&archive, &sha(&archive), &exe, "9.9.9").unwrap(),
+            install_verified(&archive, Sha256Digest::of(&archive), &target, v("9.9.9")).unwrap(),
             exe
         );
         assert_eq!(run_version(&exe).unwrap(), "notes 9.9.9");
@@ -516,7 +664,7 @@ mod tests {
             fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(!staging_left(&exe));
+        assert!(!staging_left(exe.parent().unwrap()));
     }
 
     #[test]
@@ -529,10 +677,14 @@ mod tests {
             fs::write(home.join(version).join("notes"), version).unwrap();
         }
         fs::create_dir(home.join("notes-data")).unwrap();
+        fs::create_dir(home.join("2026")).unwrap();
+        fs::create_dir(home.join("...")).unwrap();
         std::os::unix::fs::symlink("0.0.2", home.join("current")).unwrap();
         let exe = home.join("0.0.2/notes");
 
-        let installed = install_verified(&archive, &sha(&archive), &exe, "9.9.9").unwrap();
+        let target = InstallTarget::detect(&exe).unwrap();
+        let installed =
+            install_verified(&archive, Sha256Digest::of(&archive), &target, v("9.9.9")).unwrap();
         assert_eq!(installed, home.join("9.9.9/notes"));
         assert_eq!(
             fs::read_link(home.join("current")).unwrap(),
@@ -542,24 +694,49 @@ mod tests {
             run_version(&home.join("current/notes")).unwrap(),
             "notes 9.9.9"
         );
-        // The release it replaced stays for rollback; older ones go; other names stay.
-        let mut left: Vec<_> = fs::read_dir(&home)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(left, ["0.0.2", "9.9.9", "current", "notes-data"]);
+        assert_eq!(
+            entries(&home),
+            ["...", "0.0.2", "2026", "9.9.9", "current", "notes-data"]
+        );
         assert_eq!(fs::read_to_string(&exe).unwrap(), "0.0.2");
 
-        // A reinstall of the active version replaces it in place.
         let exe = home.join("9.9.9/notes");
-        install_verified(&archive, &sha(&archive), &exe, "9.9.9").unwrap();
+        let target = InstallTarget::detect(&exe).unwrap();
+        install_verified(&archive, Sha256Digest::of(&archive), &target, v("9.9.9")).unwrap();
         assert_eq!(
             fs::read_link(home.join("current")).unwrap(),
             Path::new("9.9.9")
         );
         assert!(home.join("0.0.2").is_dir());
-        assert!(!staging_left(&home.join("x")));
+        assert!(!staging_left(&home));
+    }
+
+    #[test]
+    fn failed_current_repoint_on_reinstall_restores_the_active_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = layout(dir.path(), &["0.0.2"], "0.0.2");
+        fs::remove_file(home.join("current")).unwrap();
+        fs::create_dir(home.join("current")).unwrap();
+        fs::write(home.join("current/keep"), "x").unwrap();
+
+        let scratch = tempfile::tempdir_in(&home).unwrap();
+        let staged = scratch.path().join("release");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("notes"), "new").unwrap();
+
+        let err = activate(
+            &home,
+            OsStr::new("0.0.2"),
+            &staged,
+            v("0.0.2"),
+            scratch.path(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("unchanged"), "{}", err.message);
+        assert_eq!(
+            fs::read_to_string(home.join("0.0.2/notes")).unwrap(),
+            "0.0.2"
+        );
     }
 
     #[test]
@@ -567,15 +744,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = archive(dir.path(), "9.9.8");
         let exe = installed(dir.path());
-        let wrong = "0".repeat(64);
-        assert!(install_verified(&archive, &wrong, &exe, "9.9.8").is_err());
-        assert!(install_verified(&archive, &sha(&archive), &exe, "9.9.9").is_err());
+        let target = InstallTarget::detect(&exe).unwrap();
+        let wrong = Sha256Digest([0; 32]);
+        assert!(install_verified(&archive, wrong, &target, v("9.9.8")).is_err());
+        assert!(
+            install_verified(&archive, Sha256Digest::of(&archive), &target, v("9.9.9")).is_err()
+        );
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old binary");
-        assert!(!staging_left(&exe));
+        assert!(!staging_left(exe.parent().unwrap()));
     }
 
-    /// An `install.sh` layout under `dir` with `releases` installed and
-    /// `current` spelled as `link`. Returns the release home.
     fn layout(dir: &Path, releases: &[&str], link: &str) -> PathBuf {
         let home = dir.join("opt/foglio");
         for version in releases {
@@ -606,7 +784,8 @@ mod tests {
             let home_made = layout(dir.path(), &["0.0.1", "0.0.2"], link);
             assert_eq!(home_made, home);
             let exe = home.join("0.0.2/notes");
-            install_verified(&archive, &sha(&archive), &exe, "9.9.9").unwrap();
+            let target = InstallTarget::detect(&exe).unwrap();
+            install_verified(&archive, Sha256Digest::of(&archive), &target, v("9.9.9")).unwrap();
             assert_eq!(entries(&home), ["0.0.2", "9.9.9", "current"], "{link}");
         }
     }
@@ -617,35 +796,30 @@ mod tests {
         let archive = archive(dir.path(), "9.9.9");
         let home = layout(dir.path(), &["0.0.2"], "0.0.2");
         std::os::unix::fs::symlink("missing", home.join("9.9.9")).unwrap();
+        let target = InstallTarget::detect(&home.join("0.0.2/notes")).unwrap();
         let installed =
-            install_verified(&archive, &sha(&archive), &home.join("0.0.2/notes"), "9.9.9").unwrap();
+            install_verified(&archive, Sha256Digest::of(&archive), &target, v("9.9.9")).unwrap();
         assert_eq!(run_version(&installed).unwrap(), "notes 9.9.9");
     }
 
-    // Signed with a throwaway key whose secret half was discarded. To change the
-    // fixtures, generate a new pair with `minisign -G -W`, re-sign SHA256SUMS,
-    // and replace this key.
-    const FIXTURE_KEY: &str = "RWSNqBxllmCmMV1pJhpRFa42Iw2uU2d4YYGTQQ3lh9SE/JE4clhk2f6e";
-    const FIXTURE_ARCHIVE: &[u8] = include_bytes!("../tests/fixtures/update/notes-9.9.9.tar.gz");
-    const FIXTURE_SUMS: &[u8] = include_bytes!("../tests/fixtures/update/SHA256SUMS");
-    const FIXTURE_SIG: &[u8] = include_bytes!("../tests/fixtures/update/SHA256SUMS.minisig");
-
-    /// Serve a v9.9.9 release over local HTTP: the metadata at /latest, and the
-    /// assets `edit` leaves (by name) under /download/. Returns /latest's URL.
     type Assets = Vec<(String, Vec<u8>)>;
 
-    fn serve(edit: impl FnOnce(&mut Assets)) -> String {
+    fn serve_with_extra(
+        platform: Platform,
+        extra_routes: Vec<(String, Vec<u8>)>,
+        edit: impl FnOnce(&mut Assets),
+    ) -> (String, String) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut assets = vec![
             ("SHA256SUMS".to_string(), FIXTURE_SUMS.to_vec()),
             ("SHA256SUMS.minisig".to_string(), FIXTURE_SIG.to_vec()),
+            (
+                format!("foglio-notes-v9.9.9-{}.tar.gz", platform.as_str()),
+                FIXTURE_ARCHIVE.to_vec(),
+            ),
         ];
-        if let Some(platform) = PLATFORM {
-            let name = format!("foglio-notes-v9.9.9-{platform}.tar.gz");
-            assets.push((name, FIXTURE_ARCHIVE.to_vec()));
-        }
         edit(&mut assets);
         let listed: Vec<_> = assets
             .iter()
@@ -661,6 +835,7 @@ mod tests {
             .map(|(name, body)| (format!("/download/{name}"), body))
             .collect();
         files.push(("/latest".into(), metadata.to_string().into_bytes()));
+        files.extend(extra_routes);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -684,32 +859,37 @@ mod tests {
                 let _ = stream.write_all(body);
             }
         });
-        format!("{base}/latest")
+        (base.clone(), format!("{base}/latest"))
     }
 
-    fn update(url: &str, https_only: bool, current: &str, exe: &Path) -> Result<UpdateReport> {
+    fn serve(edit: impl FnOnce(&mut Assets)) -> String {
+        serve_with_extra(Platform::LinuxX86_64, Vec::new(), edit).1
+    }
+
+    fn update(url: &str, current: &str, exe: &Path) -> Result<UpdateOutcome> {
         let source = Source {
             latest_url: url,
-            public_key: FIXTURE_KEY,
-            https_only,
+            public_key: fixture_key(),
+            allow_http: true,
         };
-        run_with(&source, current, exe, false)
+        let target = InstallTarget::detect(exe)?;
+        run_with(&source, Platform::LinuxX86_64, v(current), &target, false)
     }
 
     #[test]
     fn signed_release_is_downloaded_and_installed_beside_the_current_one() {
-        if PLATFORM.is_none() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let home = layout(dir.path(), &["0.0.1", "0.0.2"], "0.0.2");
         let url = serve(|_| {});
-        let report = update(&url, false, "0.0.2", &home.join("0.0.2/notes")).unwrap();
+        let outcome = update(&url, "0.0.2", &home.join("0.0.2/notes")).unwrap();
         assert_eq!(
-            (report.current.as_str(), report.latest.as_str()),
-            ("0.0.2", "9.9.9")
+            outcome,
+            UpdateOutcome::Updated {
+                current: v("0.0.2"),
+                latest: v("9.9.9"),
+                path: home.join("9.9.9/notes"),
+            }
         );
-        assert_eq!(report.path, Some(home.join("9.9.9/notes")));
         assert_eq!(
             run_version(&home.join("current/notes")).unwrap(),
             "notes 9.9.9"
@@ -721,22 +901,27 @@ mod tests {
     fn an_up_to_date_install_downloads_nothing_more() {
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path());
-        // No assets: any attempt to fetch one would fail the update.
         let url = serve(|assets| assets.clear());
-        let report = update(&url, false, "9.9.9", &exe).unwrap();
-        assert_eq!(report.path, None);
-        assert_eq!(fs::read_to_string(&exe).unwrap(), "old binary");
+        for current in ["9.9.9", "9.9.10"] {
+            let outcome = update(&url, current, &exe).unwrap();
+            assert_eq!(
+                outcome,
+                UpdateOutcome::UpToDate {
+                    current: v(current),
+                    latest: v("9.9.9"),
+                }
+            );
+            assert_eq!(fs::read_to_string(&exe).unwrap(), "old binary");
+        }
     }
 
     #[test]
     fn unverifiable_releases_are_refused_before_anything_changes() {
-        if PLATFORM.is_none() {
-            return;
-        }
         let refusals = [
             "valid release signature",
             "no SHA256SUMS.minisig asset",
             "does not match its signed checksum",
+            "exceeds",
         ];
         for (case, message) in refusals.into_iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
@@ -744,9 +929,10 @@ mod tests {
             let url = serve(|assets| match case {
                 0 => assets[0].1[0] ^= 1,
                 1 => drop(assets.remove(1)),
-                _ => assets[2].1.push(0),
+                2 => assets[2].1.push(0),
+                _ => assets[0].1 = vec![b' '; (MAX_METADATA_BYTES + 1) as usize],
             });
-            let error = update(&url, false, "0.0.2", &home.join("0.0.2/notes")).unwrap_err();
+            let error = update(&url, "0.0.2", &home.join("0.0.2/notes")).unwrap_err();
             assert!(error.message.contains(message), "{}", error.message);
             assert_eq!(entries(&home), ["0.0.2", "current"]);
             assert_eq!(
@@ -757,11 +943,137 @@ mod tests {
     }
 
     #[test]
-    fn plain_http_is_refused_when_https_is_required() {
+    fn plain_http_is_refused_by_github_source() {
         let dir = tempfile::tempdir().unwrap();
         let exe = installed(dir.path());
+        let target = InstallTarget::detect(&exe).unwrap();
         let url = serve(|_| {});
-        assert!(update(&url, true, "0.0.2", &exe).is_err());
-        assert!(update(&url, false, "9.9.9", &exe).is_ok());
+        let prod_like = Source {
+            latest_url: &url,
+            ..github_source()
+        };
+        assert!(
+            run_with(
+                &prod_like,
+                Platform::LinuxX86_64,
+                v("0.0.2"),
+                &target,
+                false
+            )
+            .is_err()
+        );
+        assert!(update(&url, "9.9.9", &exe).is_ok());
+    }
+
+    #[test]
+    fn real_install_sh_layout_updates_cleanly_through_bin_symlink() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_install_tar = |ver: &str| -> (Vec<u8>, Vec<u8>) {
+            let src = dir.path().join(format!("pkg-{ver}"));
+            fs::create_dir_all(&src).unwrap();
+            let bin = src.join("notes");
+            fs::write(&bin, format!("#!/bin/sh\necho 'notes {ver}'\n")).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(src.join("README.md"), "readme\n").unwrap();
+            fs::write(src.join("LICENSE"), "license\n").unwrap();
+            let out = dir.path().join(format!("notes-{ver}.tar.gz"));
+            assert!(
+                Command::new("tar")
+                    .args(["-czf", out.to_str().unwrap(), "-C", src.to_str().unwrap()])
+                    .args(["notes", "README.md", "LICENSE"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let bytes = fs::read(&out).unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let sums = format!("{digest}  foglio-notes-v{ver}-linux-x86_64.tar.gz\n").into_bytes();
+            (bytes, sums)
+        };
+
+        let mut extra = Vec::new();
+        for ver in ["0.0.1", "0.0.2"] {
+            let (tar_bytes, sums_bytes) = make_install_tar(ver);
+            extra.push((
+                format!("/releases/download/v{ver}/foglio-notes-v{ver}-linux-x86_64.tar.gz"),
+                tar_bytes,
+            ));
+            extra.push((format!("/releases/download/v{ver}/SHA256SUMS"), sums_bytes));
+        }
+        let (base, latest_url) = serve_with_extra(Platform::LinuxX86_64, extra, |_| {});
+
+        let tools = dir.path().join("tools");
+        fs::create_dir(&tools).unwrap();
+        let system_path = std::env::var_os("PATH").unwrap_or_default();
+        for tool in [
+            "sh",
+            "curl",
+            "tar",
+            "gzip",
+            "awk",
+            "cut",
+            "mv",
+            "ln",
+            "mkdir",
+            "mktemp",
+            "rm",
+            "pwd",
+            "sha256sum",
+            "shasum",
+        ] {
+            if let Some(found) = std::env::split_paths(&system_path)
+                .map(|p| p.join(tool))
+                .find(|p| p.is_file())
+            {
+                let _ = std::os::unix::fs::symlink(found, tools.join(tool));
+            }
+        }
+        let uname = tools.join("uname");
+        fs::write(
+            &uname,
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&uname, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh");
+        let home = dir.path().join("opt/foglio");
+        let bin = dir.path().join("bin");
+        for ver in ["0.0.1", "0.0.2"] {
+            let out = Command::new("sh")
+                .arg(&script)
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", &tools)
+                .env("FOGLIO_VERSION", ver)
+                .env("FOGLIO_HOME", &home)
+                .env("FOGLIO_BIN_DIR", &bin)
+                .env("FOGLIO_RELEASES_URL", format!("{base}/releases"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let linked_exe = bin.join("notes");
+        let resolved_exe = fs::canonicalize(&linked_exe).unwrap();
+        let outcome = update(&latest_url, "0.0.2", &resolved_exe).unwrap();
+        let real_home = fs::canonicalize(&home).unwrap();
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Updated {
+                current: v("0.0.2"),
+                latest: v("9.9.9"),
+                path: real_home.join("9.9.9/notes"),
+            }
+        );
+        assert_eq!(run_version(&linked_exe).unwrap(), "notes 9.9.9");
+        assert_eq!(entries(&home), ["0.0.2", "9.9.9", "current"]);
     }
 }
