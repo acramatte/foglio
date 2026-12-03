@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Refuse partial or misnamed platform assets before signing a release."""
-import re
-import sys
+"""Verify the complete release asset set and emit canonical SHA256SUMS."""
+import argparse
+import hashlib
 from pathlib import Path
+import re
 
 
 def expected_assets(version):
@@ -32,6 +33,33 @@ def verify(directory, version):
             raise ValueError(f"asset must be a nonempty regular file: {path.name}")
 
 
-if __name__ == "__main__":
-    verify(Path(sys.argv[1]), sys.argv[2])
+def write_checksums(directory, version, output=None):
+    verify(directory, version)
+    lines = []
+    for name in sorted(expected_assets(version)):
+        digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {name}\n")
+    target = output if output is not None else directory / "SHA256SUMS"
+    target.write_text("".join(lines), encoding="utf-8")
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("version")
+    parser.add_argument(
+        "--write-checksums",
+        action="store_true",
+        help="Write canonical SHA256SUMS into directory after verification succeeds.",
+    )
+    args = parser.parse_args()
+    if args.write_checksums:
+        write_checksums(args.directory, args.version)
+    else:
+        verify(args.directory, args.version)
     print("PASS: complete seven-asset release set")
+
+
+if __name__ == "__main__":
+    main()

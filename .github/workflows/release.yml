@@ -53,6 +53,9 @@ jobs:
           export FOLGLIO_VERSION="${FOLGLIO_VERSION#v}"
           bash scripts/package-linux.sh
           bash scripts/package-release.sh
+      - name: Verify CLI install script on macOS
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: python3 tests/acceptance/install_script.py
       - name: Add the cross-compilation target
         if: runner.os == 'macOS'
         run: rustup target add "${{ matrix.target }}"
@@ -102,12 +105,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Add the CLI install script
-        # Published with the release it installs from, so its checksum is signed with the rest.
         run: install -m 0755 scripts/install.sh dist/install.sh
-      - name: Verify complete artifact set
+      - name: Verify complete artifact set and write SHA256SUMS
         env:
           FOLGLIO_VERSION: ${{ github.ref_name }}
-        run: python3 scripts/verify-release-assets.py dist "${FOLGLIO_VERSION#v}"
+        run: python3 scripts/verify-release-assets.py dist "${FOLGLIO_VERSION#v}" --write-checksums
       - name: Install minisign
         run: sudo apt-get update && sudo apt-get install -y minisign
       - name: Sign the release manifest and checksums
@@ -121,13 +123,8 @@ jobs:
           printf '%s' "$MINISIGN_SECRET_KEY" > "$key"
           chmod 600 "$key"
           trap 'rm -f "$key"' EXIT
-          # The desktop app verifies release.txt against its embedded public
-          # key before showing a signed update notice.
           printf '%s\n' "$GITHUB_REF_NAME" > dist/release.txt
           minisign -Sm dist/release.txt -s "$key"
-          # Checksums let users verify any download independently of the app.
-          # All platform artifacts are present before checksumming and signing.
-          (cd dist && find . -maxdepth 1 -type f \( -name '*.deb' -o -name '*.dmg' -o -name '*.tar.gz' -o -name install.sh \) | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS)
           cat dist/SHA256SUMS
           minisign -Sm dist/SHA256SUMS -s "$key"
           ls -l dist/
