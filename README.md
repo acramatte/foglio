@@ -44,6 +44,21 @@ Every asset is checksummed in the release's signed `SHA256SUMS` and carries a bu
 
 Enter an existing library path to browse folders, tags, and search results. Use **New note** and the **Source/Preview** controls to edit; Ctrl+E toggles the view and Ctrl+S flushes a save. Selection and `init` never modify Markdown. Paths identify documents, while hashes protect revisions. Existing `id` metadata is preserved as ordinary metadata. See the [identity contract](docs/path-identity.md) and [editing and recovery details](docs/phase6.md).
 
+## Command-line tool
+
+Install `notes` for your user, without root (Linux x86_64; experimental on macOS):
+
+    curl -fsSL https://github.com/acramatte/foglio/releases/latest/download/install.sh | sh
+
+Each release goes to its own directory, `~/.local/opt/foglio/<version>`; `~/.local/opt/foglio/current` points at the active one and `~/.local/bin/notes` links to it. Set `FOGLIO_VERSION`, `FOGLIO_HOME` or `FOGLIO_BIN_DIR` before `sh` to change the release or the directories. The script checks the archive against the release's `SHA256SUMS`, and the signature on it too when `minisign` is installed.
+
+Update later from the CLI:
+
+    notes update --check   # report whether a newer release exists
+    notes update           # install it; --force reinstalls the latest release
+
+`update` installs only when `SHA256SUMS` is signed by the release key, the archive matches its checksum, and the new binary reports the release version. It then installs the release beside the current one and repoints `current`, keeping the previous release for rollback (`ln -sfn <version> ~/.local/opt/foglio/current`), and runs `doctor` on the library given by `--library` or the selected one. A `notes` copied elsewhere by hand is replaced in place. A `notes` installed by the Debian package (`/usr/bin/notes`) is left to the package; install the new `.deb` instead. The desktop app does not update itself.
+
 ## Development
 
 To run the desktop app from source, install the [native prerequisites](docs/phase4.md#build-and-run), then run `npm ci` and `npm run tauri -- dev` from `apps/desktop`.
