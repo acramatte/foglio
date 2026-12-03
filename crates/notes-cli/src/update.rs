@@ -42,14 +42,34 @@ pub struct UpdateReport {
     pub path: Option<PathBuf>,
 }
 
+/// Where releases come from and the key that signs them.
+struct Source<'a> {
+    latest_url: &'a str,
+    public_key: &'a str,
+    /// Refuse plain-HTTP URLs, including HTTPS-to-HTTP redirects.
+    https_only: bool,
+}
+
+const GITHUB: Source<'static> = Source {
+    latest_url: LATEST_RELEASE_URL,
+    public_key: RELEASE_PUBLIC_KEY,
+    https_only: true,
+};
+
 pub fn run(force: bool) -> Result<UpdateReport> {
-    let current = env!("CARGO_PKG_VERSION");
+    let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    run_with(&GITHUB, env!("CARGO_PKG_VERSION"), &exe, force)
+}
+
+fn run_with(source: &Source, current: &str, exe: &Path, force: bool) -> Result<UpdateReport> {
     let agent = ureq::AgentBuilder::new()
+        .https_only(source.https_only)
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
         .user_agent(concat!("foglio-notes/", env!("CARGO_PKG_VERSION")))
         .build();
-    let release: serde_json::Value = serde_json::from_slice(&download(&agent, LATEST_RELEASE_URL)?)
+    let release: serde_json::Value = serde_json::from_slice(&download(&agent, source.latest_url)?)
         .map_err(|e| io_error(format!("reading the latest release metadata: {e}")))?;
     let latest = release_version(&release)?;
     let update_available = newer_version(&latest, current).unwrap_or(false);
@@ -72,9 +92,7 @@ pub fn run(force: bool) -> Result<UpdateReport> {
             ),
         )
     })?;
-    let exe = std::env::current_exe()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    if package_managed(&exe) {
+    if package_managed(exe) {
         return Err(Error::new(
             ErrorCode::Unsupported,
             format!(
@@ -86,7 +104,7 @@ pub fn run(force: bool) -> Result<UpdateReport> {
     let asset = format!("foglio-notes-v{latest}-{platform}.tar.gz");
     let sums = download(&agent, &asset_url(&release, "SHA256SUMS")?)?;
     let signature = download(&agent, &asset_url(&release, "SHA256SUMS.minisig")?)?;
-    if !verify_signature(RELEASE_PUBLIC_KEY, &sums, &signature) {
+    if !verify_signature(source.public_key, &sums, &signature) {
         return Err(io_error(
             "SHA256SUMS does not carry a valid release signature; nothing was installed",
         ));
@@ -94,7 +112,7 @@ pub fn run(force: bool) -> Result<UpdateReport> {
     let expected = checksum_for(&sums, &asset)
         .ok_or_else(|| io_error(format!("signed SHA256SUMS does not list {asset}")))?;
     let archive = download(&agent, &asset_url(&release, &asset)?)?;
-    report.path = Some(install_verified(&archive, &expected, &exe, &latest)?);
+    report.path = Some(install_verified(&archive, &expected, exe, &latest)?);
     Ok(report)
 }
 
@@ -236,8 +254,9 @@ fn install_verified(
     std::fs::write(&archive_path, archive)?;
     let release = staging.path().join("release");
     std::fs::create_dir(&release)?;
+    // -o: owned by whoever runs the update (even root), never the archive's build user.
     let status = Command::new("tar")
-        .arg("-xzf")
+        .arg("-xozf")
         .arg(&archive_path)
         .arg("-C")
         .arg(&release)
@@ -250,7 +269,8 @@ fn install_verified(
         ));
     }
     let expected = format!("notes {version}");
-    let reported = run_version(&staged)?;
+    let reported = run_version(&staged)
+        .map_err(|e| io_error(format!("{}; nothing was installed", e.message)))?;
     if reported != expected {
         return Err(io_error(format!(
             "the downloaded binary reports {reported:?}, expected {expected:?}; nothing was installed"
@@ -273,7 +293,8 @@ fn install_verified(
         }
     };
     // Confirm what is now installed runs as the new version.
-    let reported = run_version(&installed)?;
+    let reported =
+        run_version(&installed).map_err(|e| io_error(format!("{} after the update", e.message)))?;
     if reported != expected {
         return Err(io_error(format!(
             "{} reports {reported:?} after the update",
@@ -288,12 +309,18 @@ fn install_verified(
 /// the one `current` named before, which stays for rollback. `scratch` is a directory in `home` removed afterwards.
 fn activate(home: &Path, release: &Path, version: &str, scratch: &Path) -> Result<PathBuf> {
     let current = home.join("current");
-    let previous = std::fs::read_link(&current).ok();
+    // The release `current` names, however its link is spelled (9.9.7/, ./9.9.7
+    // or an absolute path), so the rollback copy is recognised.
+    let home_real = std::fs::canonicalize(home).ok();
+    let previous = std::fs::canonicalize(&current)
+        .ok()
+        .filter(|p| p.parent().is_some() && p.parent() == home_real.as_deref())
+        .and_then(|p| p.file_name().map(ToOwned::to_owned));
     let target = home.join(version);
     // A reinstall of the same version steps the old copy aside, and puts it
     // back if the new one cannot take its place.
     let replaced = scratch.join("replaced");
-    let stepped_aside = target.exists();
+    let stepped_aside = target.symlink_metadata().is_ok();
     if stepped_aside {
         std::fs::rename(&target, &replaced)?;
     }
@@ -308,17 +335,27 @@ fn activate(home: &Path, release: &Path, version: &str, scratch: &Path) -> Resul
     }
     // rename(2) replaces the link itself, so `current` always resolves.
     let link = scratch.join("current");
-    std::os::unix::fs::symlink(version, &link)?;
-    std::fs::rename(&link, &current)?;
-    // Prune only when the active release changed: a reinstall keeps the rollback copy.
-    if previous.as_deref() == Some(Path::new(version)) {
+    std::os::unix::fs::symlink(version, &link)
+        .and_then(|()| std::fs::rename(&link, &current))
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::Permission,
+                format!(
+                    "could not point {} at {version}; the active release is unchanged: {e}",
+                    current.display()
+                ),
+            )
+        })?;
+    // Prune only when the active release changed: a reinstall keeps the rollback
+    // copy. Best effort: the update itself is done.
+    if previous.as_deref() == Some(std::ffi::OsStr::new(version)) {
         return Ok(target.join("notes"));
     }
-    for entry in std::fs::read_dir(home)?.flatten() {
+    for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let keep = name == "current"
             || name == version
-            || previous.as_deref() == Some(Path::new(&name))
+            || previous.as_deref() == Some(name.as_os_str())
             || !name.to_str().is_some_and(|n| {
                 !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             });
@@ -340,7 +377,7 @@ fn run_version(path: &Path) -> Result<String> {
             }
             Ok(_) => {
                 return Err(io_error(format!(
-                    "{} --version failed (corrupt download or wrong platform); nothing was installed",
+                    "{} --version failed (corrupt download or wrong platform)",
                     path.display()
                 )));
             }
@@ -535,5 +572,196 @@ mod tests {
         assert!(install_verified(&archive, &sha(&archive), &exe, "9.9.9").is_err());
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old binary");
         assert!(!staging_left(&exe));
+    }
+
+    /// An `install.sh` layout under `dir` with `releases` installed and
+    /// `current` spelled as `link`. Returns the release home.
+    fn layout(dir: &Path, releases: &[&str], link: &str) -> PathBuf {
+        let home = dir.join("opt/foglio");
+        for version in releases {
+            fs::create_dir_all(home.join(version)).unwrap();
+            fs::write(home.join(version).join("notes"), version).unwrap();
+        }
+        std::os::unix::fs::symlink(link, home.join("current")).unwrap();
+        home
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn rollback_links_spelled_other_ways_keep_their_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive(dir.path(), "9.9.9");
+        let absolute = dir.path().join("opt/foglio/0.0.2");
+        for link in ["0.0.2/", "./0.0.2", absolute.to_str().unwrap()] {
+            let home = dir.path().join("opt/foglio");
+            let _ = fs::remove_dir_all(&home);
+            let home_made = layout(dir.path(), &["0.0.1", "0.0.2"], link);
+            assert_eq!(home_made, home);
+            let exe = home.join("0.0.2/notes");
+            install_verified(&archive, &sha(&archive), &exe, "9.9.9").unwrap();
+            assert_eq!(entries(&home), ["0.0.2", "9.9.9", "current"], "{link}");
+        }
+    }
+
+    #[test]
+    fn a_dangling_link_at_the_version_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive(dir.path(), "9.9.9");
+        let home = layout(dir.path(), &["0.0.2"], "0.0.2");
+        std::os::unix::fs::symlink("missing", home.join("9.9.9")).unwrap();
+        let installed =
+            install_verified(&archive, &sha(&archive), &home.join("0.0.2/notes"), "9.9.9").unwrap();
+        assert_eq!(run_version(&installed).unwrap(), "notes 9.9.9");
+    }
+
+    // Signed with a throwaway key whose secret half was discarded. To change the
+    // fixtures, generate a new pair with `minisign -G -W`, re-sign SHA256SUMS,
+    // and replace this key.
+    const FIXTURE_KEY: &str = "RWSNqBxllmCmMV1pJhpRFa42Iw2uU2d4YYGTQQ3lh9SE/JE4clhk2f6e";
+    const FIXTURE_ARCHIVE: &[u8] = include_bytes!("../tests/fixtures/update/notes-9.9.9.tar.gz");
+    const FIXTURE_SUMS: &[u8] = include_bytes!("../tests/fixtures/update/SHA256SUMS");
+    const FIXTURE_SIG: &[u8] = include_bytes!("../tests/fixtures/update/SHA256SUMS.minisig");
+
+    /// Serve a v9.9.9 release over local HTTP: the metadata at /latest, and the
+    /// assets `edit` leaves (by name) under /download/. Returns /latest's URL.
+    type Assets = Vec<(String, Vec<u8>)>;
+
+    fn serve(edit: impl FnOnce(&mut Assets)) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut assets = vec![
+            ("SHA256SUMS".to_string(), FIXTURE_SUMS.to_vec()),
+            ("SHA256SUMS.minisig".to_string(), FIXTURE_SIG.to_vec()),
+        ];
+        if let Some(platform) = PLATFORM {
+            let name = format!("foglio-notes-v9.9.9-{platform}.tar.gz");
+            assets.push((name, FIXTURE_ARCHIVE.to_vec()));
+        }
+        edit(&mut assets);
+        let listed: Vec<_> = assets
+            .iter()
+            .map(|(name, _)| {
+                serde_json::json!({"name": name, "browser_download_url": format!("{base}/download/{name}")})
+            })
+            .collect();
+        let metadata = serde_json::json!({
+            "tag_name": "v9.9.9", "draft": false, "prerelease": false, "assets": listed,
+        });
+        let mut files: Vec<_> = assets
+            .into_iter()
+            .map(|(name, body)| (format!("/download/{name}"), body))
+            .collect();
+        files.push(("/latest".into(), metadata.to_string().into_bytes()));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    header.clear();
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body) = files
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map_or(("404 Not Found", &[][..]), |(_, b)| ("200 OK", &b[..]));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        format!("{base}/latest")
+    }
+
+    fn update(url: &str, https_only: bool, current: &str, exe: &Path) -> Result<UpdateReport> {
+        let source = Source {
+            latest_url: url,
+            public_key: FIXTURE_KEY,
+            https_only,
+        };
+        run_with(&source, current, exe, false)
+    }
+
+    #[test]
+    fn signed_release_is_downloaded_and_installed_beside_the_current_one() {
+        if PLATFORM.is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = layout(dir.path(), &["0.0.1", "0.0.2"], "0.0.2");
+        let url = serve(|_| {});
+        let report = update(&url, false, "0.0.2", &home.join("0.0.2/notes")).unwrap();
+        assert_eq!(
+            (report.current.as_str(), report.latest.as_str()),
+            ("0.0.2", "9.9.9")
+        );
+        assert_eq!(report.path, Some(home.join("9.9.9/notes")));
+        assert_eq!(
+            run_version(&home.join("current/notes")).unwrap(),
+            "notes 9.9.9"
+        );
+        assert_eq!(entries(&home), ["0.0.2", "9.9.9", "current"]);
+    }
+
+    #[test]
+    fn an_up_to_date_install_downloads_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        // No assets: any attempt to fetch one would fail the update.
+        let url = serve(|assets| assets.clear());
+        let report = update(&url, false, "9.9.9", &exe).unwrap();
+        assert_eq!(report.path, None);
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old binary");
+    }
+
+    #[test]
+    fn unverifiable_releases_are_refused_before_anything_changes() {
+        if PLATFORM.is_none() {
+            return;
+        }
+        let refusals = [
+            "valid release signature",
+            "no SHA256SUMS.minisig asset",
+            "does not match its signed checksum",
+        ];
+        for (case, message) in refusals.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let home = layout(dir.path(), &["0.0.2"], "0.0.2");
+            let url = serve(|assets| match case {
+                0 => assets[0].1[0] ^= 1,
+                1 => drop(assets.remove(1)),
+                _ => assets[2].1.push(0),
+            });
+            let error = update(&url, false, "0.0.2", &home.join("0.0.2/notes")).unwrap_err();
+            assert!(error.message.contains(message), "{}", error.message);
+            assert_eq!(entries(&home), ["0.0.2", "current"]);
+            assert_eq!(
+                fs::read_link(home.join("current")).unwrap(),
+                Path::new("0.0.2")
+            );
+        }
+    }
+
+    #[test]
+    fn plain_http_is_refused_when_https_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let url = serve(|_| {});
+        assert!(update(&url, true, "0.0.2", &exe).is_err());
+        assert!(update(&url, false, "9.9.9", &exe).is_ok());
     }
 }

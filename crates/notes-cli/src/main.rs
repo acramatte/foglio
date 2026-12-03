@@ -316,10 +316,17 @@ fn run_update(cli: &Cli, force: bool) -> Result<Output> {
                     "Doctor: {} issue(s) found; run `notes doctor` for details.",
                     v["diagnostics"].as_array().map_or(0, Vec::len)
                 ),
-                Some(v) => format!(
-                    "Doctor: not run; no library resolved ({}). Pass --library to check one.",
-                    v["error"]["message"].as_str().unwrap_or("unknown error")
-                ),
+                Some(v) => {
+                    let error = v["error"]["message"].as_str().unwrap_or("unknown error");
+                    match &cli.library {
+                        Some(library) => {
+                            format!("Doctor: could not check {}: {error}", library.display())
+                        }
+                        None => format!(
+                            "Doctor: not run; no selected library could be opened ({error}). Pass --library to check one."
+                        ),
+                    }
+                }
                 None => "Doctor: could not run the new binary's doctor.".to_string(),
             };
             doctor = report.unwrap_or(Value::Null);

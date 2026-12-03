@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/install.sh"
 RELEASE_KEY = (ROOT / "docs/foglio-release.pub").read_text().splitlines()[1]
 ASSET = "foglio-notes-v{}-linux-x86_64.tar.gz"
-TOOLS = ["sh", "curl", "tar", "gzip", "awk", "cut", "mv", "ln", "readlink", "mkdir", "mktemp", "rm", "sha256sum"]
+TOOLS = ["sh", "curl", "tar", "gzip", "awk", "cut", "mv", "ln", "mkdir", "mktemp", "rm"]
 
 
 class Release(http.server.BaseHTTPRequestHandler):
@@ -109,6 +109,10 @@ class InstallScript(unittest.TestCase):
             path = shutil.which(tool)
             self.assertIsNotNone(path, f"{tool} is required to run install.sh")
             (self.tools / tool).symlink_to(path)
+        # install.sh uses sha256sum, or shasum where only that exists (macOS).
+        digest = shutil.which("sha256sum") or shutil.which("shasum")
+        self.assertIsNotNone(digest, "sha256sum or shasum is required to run install.sh")
+        (self.tools / Path(digest).name).symlink_to(digest)
         self.shim("uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac')
 
     def shim(self, name, body):
@@ -165,6 +169,61 @@ class InstallScript(unittest.TestCase):
         (self.opt / "notes-data").mkdir()
         self.assertInstalled(self.install("9.9.9"), "9.9.9")
         self.assertEqual(self.entries(), ["9.9.8", "9.9.9", "current", "notes-data"])
+
+    def test_rollback_links_spelled_other_ways_keep_their_release(self):
+        for version in ("9.9.7", "9.9.8"):
+            publish(version)
+            self.assertInstalled(self.install(version), version)
+        # How a hand rollback might spell the link: tab completion adds a slash.
+        for spelling in ("9.9.7/", "./9.9.7", str(self.opt / "9.9.7")):
+            os.remove(self.opt / "current")
+            os.symlink(spelling, self.opt / "current")
+            self.assertInstalled(self.install("9.9.7"), "9.9.7")
+            self.assertEqual(self.entries(), ["9.9.7", "9.9.8", "current"], spelling)
+        os.remove(self.opt / "current")
+        os.symlink("9.9.7/", self.opt / "current")
+        publish("9.9.9")
+        self.assertInstalled(self.install("9.9.9"), "9.9.9")
+        self.assertEqual(self.entries(), ["9.9.7", "9.9.9", "current"])
+
+    def test_relative_directories_are_resolved_from_where_it_runs(self):
+        publish("9.9.9")
+        work = self.base / "work"
+        work.mkdir()
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(self.tools),
+            "FOGLIO_RELEASES_URL": f"http://127.0.0.1:{self.server.server_port}/releases",
+            "FOGLIO_VERSION": "9.9.9",
+            "FOGLIO_HOME": "opt",
+            "FOGLIO_BIN_DIR": "bin/",
+        }
+        result = subprocess.run(["sh", str(SCRIPT)], cwd=work, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(work / "bin/notes"), str(work / "opt/current/notes"))
+        out = subprocess.run([str(work / "bin/notes"), "--version"], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "notes 9.9.9")
+
+    def test_a_dangling_link_at_the_version_is_replaced(self):
+        publish("9.9.9")
+        self.opt.mkdir(parents=True)
+        os.symlink("missing", self.opt / "9.9.9")
+        self.assertInstalled(self.install("9.9.9"), "9.9.9")
+
+    def test_a_current_that_cannot_be_repointed_stops_before_anything_else_changes(self):
+        publish("9.9.8")
+        publish("9.9.9")
+        self.assertInstalled(self.install("9.9.8"), "9.9.8")
+        os.remove(self.opt / "current")
+        (self.opt / "current").mkdir()
+        (self.opt / "current/keep").write_text("x")
+        before = os.readlink(self.link)
+        result = self.install("9.9.9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("current", result.stderr)
+        self.assertNotIn("Usage", result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.link), before)
+        self.assertTrue((self.opt / "9.9.8").is_dir())
 
     def test_a_standalone_notes_is_replaced_by_the_link(self):
         publish("9.9.9")
