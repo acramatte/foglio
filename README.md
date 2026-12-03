@@ -35,6 +35,7 @@ Download the installer for your platform from the [latest release](https://githu
 - `Foglio_<version>_amd64.deb` — Debian/Ubuntu (x86_64) desktop package
 - `Foglio_<version>_aarch64.dmg` / `Foglio_<version>_x64.dmg` — macOS desktop builds
 - `foglio-notes-v<version>-linux-x86_64.tar.gz` / `-darwin-aarch64.tar.gz` / `-darwin-x86_64.tar.gz` — standalone `notes` CLI archives
+- `install.sh` — installs the `notes` CLI for your user; see [Command-line tool](#command-line-tool)
 
 Every asset is checksummed in the release's signed `SHA256SUMS` and carries a build-provenance attestation. Verify before installing:
 

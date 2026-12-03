@@ -38,10 +38,13 @@ main() {
   command -v curl >/dev/null 2>&1 || fail "curl is required"
   command -v tar >/dev/null 2>&1 || fail "tar is required"
 
+  # replace_link renames a new symlink over an existing one with rename(2), so
+  # the old name always resolves, and never moves it into the directory the
+  # old link points at: GNU mv needs -T for that, BSD mv -h.
   case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) platform=linux-x86_64 ;;
-    Darwin-arm64) platform=darwin-aarch64 ;;
-    Darwin-x86_64) platform=darwin-x86_64 ;;
+    Linux-x86_64) platform=linux-x86_64 replace_link="mv -fT" ;;
+    Darwin-arm64) platform=darwin-aarch64 replace_link="mv -fh" ;;
+    Darwin-x86_64) platform=darwin-x86_64 replace_link="mv -fh" ;;
     *) fail "no prebuilt notes CLI for $(uname -s) $(uname -m); build from source: $REPO" ;;
   esac
 
@@ -63,9 +66,15 @@ main() {
   base="$RELEASES/download/v$version"
 
   mkdir -p "$home" "$bin_dir"
+  # Absolute, so links made below resolve wherever they are read from.
+  home=$(cd "$home" && pwd -P)
+  bin_dir=$(cd "$bin_dir" && pwd -P)
   # Staged inside $home so the final renames stay on one filesystem.
   stage=$(mktemp -d "$home/.install-XXXXXX")
-  trap 'rm -rf "$stage"' EXIT INT TERM
+  bin_link="$bin_dir/.notes-link-$$"
+  trap 'rm -rf "$stage" "$bin_link"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   say "Downloading notes $version ($platform)..."
   curl -fsSL -o "$stage/$asset" "$base/$asset" || fail "could not download $base/$asset"
@@ -87,7 +96,8 @@ main() {
     fail "$asset does not match its checksum; nothing was installed"
 
   mkdir "$stage/$version"
-  tar -xzf "$stage/$asset" -C "$stage/$version" notes README.md LICENSE ||
+  # -o: owned by whoever runs this, never the archive's build user.
+  tar -xozf "$stage/$asset" -C "$stage/$version" notes README.md LICENSE ||
     fail "could not extract $asset"
   reported=$("$stage/$version/notes" --version) || fail "the downloaded notes does not run"
   [ "$reported" = "notes $version" ] ||
@@ -95,29 +105,35 @@ main() {
 
   # Put the version in place: a reinstall of the same version steps the old
   # copy aside, and puts it back if the new one cannot take its place.
-  previous=$(readlink "$home/current" 2>/dev/null || true)
-  if [ -e "$home/$version" ]; then
+  # The release `current` names, however its link is spelled (9.9.7/, ./9.9.7
+  # or an absolute path), so the rollback copy is recognised.
+  previous=$(cd "$home/current" 2>/dev/null && pwd -P || true)
+  case "$previous" in
+    "$home"/*/*) previous= ;;
+    "$home"/*) previous="${previous#"$home"/}" ;;
+    *) previous= ;;
+  esac
+  if [ -e "$home/$version" ] || [ -L "$home/$version" ]; then
     mv "$home/$version" "$stage/replaced"
   fi
   if ! mv "$stage/$version" "$home/$version"; then
-    [ -e "$stage/replaced" ] && mv "$stage/replaced" "$home/$version"
+    if [ -e "$stage/replaced" ] || [ -L "$stage/replaced" ]; then
+      mv "$stage/replaced" "$home/$version"
+    fi
     fail "could not install into $home/$version"
   fi
 
-  # Repoint `current` by renaming a new link over it, so it always resolves.
-  # GNU mv needs -T not to move the link into the directory `current` names;
-  # BSD mv has no -T, and there ln -sfh replaces the link instead.
   ln -s "$version" "$stage/current"
-  if ! mv -fT "$stage/current" "$home/current" 2>/dev/null; then
-    ln -sfh "$version" "$home/current"
-  fi
+  $replace_link "$stage/current" "$home/current" ||
+    fail "could not point $home/current at $version; the active release is unchanged"
 
   link="$bin_dir/notes"
   if [ -e "$link" ] && [ ! -L "$link" ]; then
     say "Replacing the standalone $link with a link to the installed release."
   fi
-  ln -s "$home/current/notes" "$stage/notes-link"
-  mv -f "$stage/notes-link" "$link"
+  # Made in $bin_dir, so the rename stays on that filesystem.
+  ln -s "$home/current/notes" "$bin_link"
+  $replace_link "$bin_link" "$link" || fail "could not link $link"
 
   # Keep the active and the previous release; remove older ones. A reinstall
   # of the active version changes nothing to prune.
