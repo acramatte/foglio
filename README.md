@@ -54,8 +54,8 @@ Each release goes to its own directory, `~/.local/opt/foglio/<version>`; `~/.loc
 
 Update later from the CLI:
 
-    notes update --check   # report whether a newer release exists
-    notes update           # install it; --force reinstalls the latest release
+    notes update           # install the latest release, or report that you have it
+    notes update --force   # reinstall the latest release
 
 `update` installs only when `SHA256SUMS` is signed by the release key, the archive matches its checksum, and the new binary reports the release version. It then installs the release beside the current one and repoints `current`, keeping the previous release for rollback (`ln -sfn <version> ~/.local/opt/foglio/current`), and runs `doctor` on the library given by `--library` or the selected one. A `notes` copied elsewhere by hand is replaced in place. A `notes` installed by the Debian package (`/usr/bin/notes`) is left to the package; install the new `.deb` instead. The desktop app does not update itself.
 

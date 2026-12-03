@@ -87,9 +87,6 @@ enum Command {
     },
     /// Install the latest signed GitHub release of this CLI where it is installed, then run doctor.
     Update {
-        /// Only report whether a newer release exists.
-        #[arg(long, conflicts_with = "force")]
-        check: bool,
         /// Reinstall the latest release even when already up to date.
         #[arg(long)]
         force: bool,
@@ -108,8 +105,8 @@ struct Output {
 }
 fn execute(cli: &Cli) -> Result<Output> {
     let command = cli.command.as_ref().unwrap();
-    if let Command::Update { check, force } = command {
-        return run_update(cli, *check, *force);
+    if let Command::Update { force } = command {
+        return run_update(cli, *force);
     }
     if let Command::Init { directory } = command {
         if cli.library.is_some() {
@@ -294,14 +291,11 @@ fn execute(cli: &Cli) -> Result<Output> {
         human,
     })
 }
-fn run_update(cli: &Cli, check: bool, force: bool) -> Result<Output> {
-    let r = update::run(check, force)?;
+fn run_update(cli: &Cli, force: bool) -> Result<Output> {
+    let r = update::run(force)?;
     let (current, latest) = (&r.current, &r.latest);
     let mut doctor = Value::Null;
     let human = match &r.path {
-        None if r.update_available => {
-            format!("Update available: notes {latest} (you have {current}). Run `notes update`.\n")
-        }
         None => format!("notes {current} is up to date (latest release: {latest}).\n"),
         Some(path) => {
             // Doctor from the new binary, as a post-install check of the library it serves.
@@ -339,7 +333,6 @@ fn run_update(cli: &Cli, check: bool, force: bool) -> Result<Output> {
         result: json!({
             "current": current,
             "latest": latest,
-            "update_available": r.update_available,
             "updated": r.path.is_some(),
             "path": r.path,
             "doctor": doctor,
