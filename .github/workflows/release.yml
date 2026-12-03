@@ -101,6 +101,9 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Add the CLI install script
+        # Published with the release it installs from, so its checksum is signed with the rest.
+        run: install -m 0755 scripts/install.sh dist/install.sh
       - name: Verify complete artifact set
         env:
           FOLGLIO_VERSION: ${{ github.ref_name }}
@@ -124,7 +127,7 @@ jobs:
           minisign -Sm dist/release.txt -s "$key"
           # Checksums let users verify any download independently of the app.
           # All platform artifacts are present before checksumming and signing.
-          (cd dist && find . -maxdepth 1 -type f \( -name '*.deb' -o -name '*.dmg' -o -name '*.tar.gz' \) | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS)
+          (cd dist && find . -maxdepth 1 -type f \( -name '*.deb' -o -name '*.dmg' -o -name '*.tar.gz' -o -name install.sh \) | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS)
           cat dist/SHA256SUMS
           minisign -Sm dist/SHA256SUMS -s "$key"
           ls -l dist/
@@ -135,6 +138,7 @@ jobs:
             dist/*.deb
             dist/*.dmg
             dist/*.tar.gz
+            dist/install.sh
       - name: Generate the changes section
         uses: orhun/git-cliff-action@3d96a18cc4ec17e9dc69ddcc424ccafaf1f78ce2 # v4.9.0
         with:

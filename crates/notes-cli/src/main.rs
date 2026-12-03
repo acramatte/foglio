@@ -7,12 +7,13 @@ use std::{
     path::PathBuf,
     process::ExitCode,
 };
+mod update;
 #[derive(Parser)]
 #[command(
     name = "notes",
     version,
     about = "Foglio: local-first Markdown notes",
-    after_help = "Linux local filesystems only. Delete is permanent: --yes or interactive confirmation required. Paths are library-relative .md paths; no IDs or adoption required. Exit codes: 0 success; 1 operational/partial; 2 usage; 3 not found; 4 conflict/busy; 5 doctor found issues. doctor is read-only; reindex is the explicit cache repair. JSON emits result, diagnostics, incomplete, error. Search is literal by default; --phrase/--prefix/--smart are explicit. rescan/reindex read all notes. No sync/watcher commands."
+    after_help = "Linux local filesystems only. Delete is permanent: --yes or interactive confirmation required. Paths are library-relative .md paths; no IDs or adoption required. Exit codes: 0 success; 1 operational/partial; 2 usage; 3 not found; 4 conflict/busy; 5 doctor found issues. doctor is read-only; reindex is the explicit cache repair. JSON emits result, diagnostics, incomplete, error. Search is literal by default; --phrase/--prefix/--smart are explicit. rescan/reindex read all notes. No sync/watcher commands. update is the only command that uses the network (GitHub releases)."
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -84,6 +85,15 @@ enum Command {
         #[command(subcommand)]
         command: TagCommand,
     },
+    /// Install the latest signed GitHub release of this CLI where it is installed, then run doctor.
+    Update {
+        /// Only report whether a newer release exists.
+        #[arg(long, conflicts_with = "force")]
+        check: bool,
+        /// Reinstall the latest release even when already up to date.
+        #[arg(long)]
+        force: bool,
+    },
 }
 #[derive(Subcommand)]
 enum TagCommand {
@@ -98,6 +108,9 @@ struct Output {
 }
 fn execute(cli: &Cli) -> Result<Output> {
     let command = cli.command.as_ref().unwrap();
+    if let Command::Update { check, force } = command {
+        return run_update(cli, *check, *force);
+    }
     if let Command::Init { directory } = command {
         if cli.library.is_some() {
             return Err(Error::new(
@@ -121,7 +134,7 @@ fn execute(cli: &Cli) -> Result<Output> {
     let mut diagnostics = json!([]);
     let mut incomplete = false;
     let (result, human) = match command {
-        Command::Init { .. } => unreachable!(),
+        Command::Init { .. } | Command::Update { .. } => unreachable!(),
         Command::Search {
             query,
             phrase,
@@ -278,6 +291,61 @@ fn execute(cli: &Cli) -> Result<Output> {
         result,
         diagnostics,
         incomplete,
+        human,
+    })
+}
+fn run_update(cli: &Cli, check: bool, force: bool) -> Result<Output> {
+    let r = update::run(check, force)?;
+    let (current, latest) = (&r.current, &r.latest);
+    let mut doctor = Value::Null;
+    let human = match &r.path {
+        None if r.update_available => {
+            format!("Update available: notes {latest} (you have {current}). Run `notes update`.\n")
+        }
+        None => format!("notes {current} is up to date (latest release: {latest}).\n"),
+        Some(path) => {
+            // Doctor from the new binary, as a post-install check of the library it serves.
+            let mut child = std::process::Command::new(path);
+            if let Some(library) = &cli.library {
+                child.arg("--library").arg(library);
+            }
+            let report = child
+                .args(["--json", "doctor"])
+                .output()
+                .ok()
+                .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok());
+            let check = match &report {
+                Some(v) if v["error"].is_null() && v["incomplete"] == false => {
+                    "Doctor: no issues found.".to_string()
+                }
+                Some(v) if v["error"].is_null() => format!(
+                    "Doctor: {} issue(s) found; run `notes doctor` for details.",
+                    v["diagnostics"].as_array().map_or(0, Vec::len)
+                ),
+                Some(v) => format!(
+                    "Doctor: not run; no library resolved ({}). Pass --library to check one.",
+                    v["error"]["message"].as_str().unwrap_or("unknown error")
+                ),
+                None => "Doctor: could not run the new binary's doctor.".to_string(),
+            };
+            doctor = report.unwrap_or(Value::Null);
+            format!(
+                "Updated {} ({current} -> {latest}); verified signature, checksum and version.\n{check}\n",
+                path.display()
+            )
+        }
+    };
+    Ok(Output {
+        result: json!({
+            "current": current,
+            "latest": latest,
+            "update_available": r.update_available,
+            "updated": r.path.is_some(),
+            "path": r.path,
+            "doctor": doctor,
+        }),
+        diagnostics: json!([]),
+        incomplete: false,
         human,
     })
 }

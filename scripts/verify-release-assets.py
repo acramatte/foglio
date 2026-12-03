@@ -15,6 +15,7 @@ def expected_assets(version):
         f"foglio-notes-v{version}-linux-x86_64.tar.gz",
         f"foglio-notes-v{version}-darwin-aarch64.tar.gz",
         f"foglio-notes-v{version}-darwin-x86_64.tar.gz",
+        "install.sh",
     }
 
 
@@ -33,4 +34,4 @@ def verify(directory, version):
 
 if __name__ == "__main__":
     verify(Path(sys.argv[1]), sys.argv[2])
-    print("PASS: complete six-artifact release set")
+    print("PASS: complete seven-asset release set")

@@ -103,7 +103,8 @@ state that runtime tests were not run instead of claiming runtime qualification.
 - `v*` tags trigger the [release workflow](.github/workflows/release.yml). Tagging,
   publishing releases, and changing signing configuration require explicit
   approval. Scripts use `FOLGLIO_VERSION` and `FOLGLIO_TARGET` (spelling intentional).
-- Assets are Linux x86_64 `.deb` and CLI `.tar.gz`, plus experimental macOS
+- Assets are Linux x86_64 `.deb` and CLI `.tar.gz`, the CLI `install.sh`
+  ([script](scripts/install.sh); `notes update` shares its layout), plus experimental macOS
   arm64/x86_64 `.dmg` and CLI `.tar.gz`. A build does not qualify a platform:
   Linux local filesystems are the documented safety qualification; macOS is
   experimental and Windows is unsupported.

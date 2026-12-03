@@ -4,7 +4,8 @@ Local-first Markdown document application: headless Rust core, filesystem CLI (`
 
 ## Artifacts
 
-- `foglio-notes-vX.Y.Z-linux-x86_64.tar.gz` — CLI-only (`notes`) plus README and LICENSE. Extract and copy `notes` to a directory on your `PATH`.
+- `install.sh` — installs the `notes` CLI for your user, without root: `curl -fsSL https://github.com/acramatte/foglio/releases/latest/download/install.sh | sh`. It puts each release in `~/.local/opt/foglio/<version>` and links `~/.local/bin/notes`; `notes update` installs later releases the same way.
+- `foglio-notes-vX.Y.Z-linux-x86_64.tar.gz` — CLI-only (`notes`) plus README and LICENSE, as `install.sh` downloads it.
 - `Foglio_X.Y.Z_amd64.deb` — Debian package installing `/usr/bin/notes`, `/usr/bin/foglio-desktop` (Tauri desktop app), icon and desktop entry. Install with `sudo apt install ./Foglio_X.Y.Z_amd64.deb`.
 - `Foglio_X.Y.Z_aarch64.dmg` / `Foglio_X.Y.Z_x64.dmg` — **unsigned, experimental** macOS desktop builds (Apple Silicon / Intel). Right-click → Open on first launch to bypass Gatekeeper. The macOS port is unqualified: filesystem guarantees were verified on Linux only, and macOS/Windows remain unsupported platforms (see below).
 - `foglio-notes-vX.Y.Z-darwin-aarch64.tar.gz` / `-darwin-x86_64.tar.gz` — unsigned experimental macOS CLI builds.

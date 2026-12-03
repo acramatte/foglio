@@ -2430,9 +2430,12 @@ name = "notes-cli"
 version = "0.6.1"
 dependencies = [
  "clap",
+ "minisign-verify",
  "notes-core",
  "serde_json",
+ "sha2",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
